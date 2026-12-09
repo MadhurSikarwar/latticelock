@@ -73,7 +73,46 @@
 }
 .live button[aria-pressed="true"] {
   background: var(--amber);
+  border-color: var(--amber-ink);
   color: var(--fg);
+}
+/* Node connectivity: a plain toggle with a lamp, amber while the node is cut off. */
+.node-toggle .dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+}
+.node-toggle .dot-on {
+  background: var(--allow);
+}
+.node-toggle .dot-off {
+  background: var(--deny);
+}
+/* Earlier results, newest first, under the current one. */
+.live-history {
+  display: grid;
+  gap: 4px;
+  margin: -4px 16px 16px;
+  padding: 10px 12px;
+  list-style: none;
+  border-left: 3px solid var(--line);
+  background: var(--bg-2);
+  font-size: 12px;
+  color: var(--fg-dim);
+}
+.live-history li {
+  display: flex;
+  gap: 10px;
+  overflow-wrap: anywhere;
+}
+.live-history time {
+  flex: none;
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+.live-history li.bad span {
+  color: var(--deny);
 }
 
 .live input:not([type]):focus-visible,

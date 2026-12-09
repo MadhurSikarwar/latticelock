@@ -178,6 +178,15 @@ kbd {
   color: var(--bg);
   overflow-wrap: anywhere;
 }
+.import-error p {
+  margin: 0;
+  line-height: 1.5;
+}
+/* A long message must not squeeze the button until its word breaks. */
+.import-error .button {
+  flex: none;
+  overflow-wrap: normal;
+}
 .totals {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -985,6 +994,15 @@ dialog::backdrop {
 }
 .grant-none {
   color: var(--amber-ink);
+}
+.grant-end {
+  flex-basis: 100%;
+  font-size: 12px;
+  color: var(--fg-dim);
+}
+.grant-ended {
+  color: var(--deny);
+  font-weight: 600;
 }
 .alert-list .review {
   margin-top: 6px;

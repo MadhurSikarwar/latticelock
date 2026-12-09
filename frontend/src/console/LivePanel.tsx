@@ -9,6 +9,21 @@ const LOGS = ["adapter", "authority", "gateway", "node-a", "node-b", "node-c"];
 const CALLERS = ["maya-app", "noor-app", "ops-console"];
 
 type Row = Record<string, string | number>;
+/** One finished action, newest first in the panel's history. */
+interface Done {
+  id: number;
+  text: string;
+  ok: boolean;
+  at: string;
+}
+const HISTORY = 5;
+/** How long a new grant lasts ("" = no end); nodes refuse it afterwards on their own. */
+const GRANT_ENDS = [
+  { value: "", label: "No end" },
+  { value: "60", label: "1 minute" },
+  { value: "600", label: "10 minutes" },
+  { value: "3600", label: "1 hour" },
+];
 
 interface Props {
   snapshot: Snapshot;
@@ -112,6 +127,8 @@ export default function LivePanel({ snapshot, refresh, reset }: Props) {
   const [result, setResult] = useState("");
   const [rows, setRows] = useState<Row[]>([]);
   const [failed, setFailed] = useState(false);
+  const [history, setHistory] = useState<Done[]>([]);
+  const [grantEnds, setGrantEnds] = useState("");
   const chosenDevice = device || devices[0]?.id || "";
   const to =
     recipient !== actor ? recipient : (ACTORS.find((a) => a !== actor) ?? "");
@@ -122,6 +139,22 @@ export default function LivePanel({ snapshot, refresh, reset }: Props) {
   }));
   const plain = (values: string[]) => values.map((value) => ({ value }));
 
+  const remember = (text: string, ok: boolean) =>
+    setHistory((earlier) =>
+      [
+        {
+          id: (earlier[0]?.id ?? 0) + 1,
+          text,
+          ok,
+          at: new Date().toLocaleTimeString([], {
+            hour: "2-digit",
+            minute: "2-digit",
+            second: "2-digit",
+          }),
+        },
+        ...earlier,
+      ].slice(0, HISTORY),
+    );
   async function run(label: string, work: () => Promise<ActionResult>) {
     setBusy(true);
     setFailed(false);
@@ -129,12 +162,13 @@ export default function LivePanel({ snapshot, refresh, reset }: Props) {
       const reply = await work();
       setResult(`${label}: ${reply.summary}`);
       setRows(rowsOf(reply.raw));
+      remember(`${label}: ${reply.summary}`, true);
     } catch (error) {
+      const text = `${label}: ${error instanceof BridgeError ? error.message : "failed"}`;
       setFailed(true);
       setRows([]);
-      setResult(
-        `${label}: ${error instanceof BridgeError ? error.message : "failed"}`,
-      );
+      setResult(text);
+      remember(text, false);
     }
     try {
       await refresh();
@@ -145,8 +179,12 @@ export default function LivePanel({ snapshot, refresh, reset }: Props) {
   }
   const action = (label: string, body: Record<string, unknown>) =>
     void run(label, () => bridge.action(body));
-  const adapter = (label: string, body: Record<string, unknown>) =>
-    void run(label, () => bridge.adapter(body));
+  const adapter = (
+    label: string,
+    body: Record<string, unknown>,
+    done?: string,
+  ) => void run(label, () => bridge.adapter(body, done));
+  const reviewed = alertId || snapshot.alerts[0]?.id || "";
   const button = (label: string, onClick: () => void) => (
     <button className="button button-small" onClick={onClick}>
       {label}
@@ -193,7 +231,11 @@ export default function LivePanel({ snapshot, refresh, reset }: Props) {
               }),
             )}
             {button("Revoke actor", () =>
-              adapter("Adapter revoke", { op: "revoke", actor }),
+              adapter(
+                "Adapter revoke",
+                { op: "revoke", actor },
+                `${actor} is revoked in the adapter`,
+              ),
             )}
           </div>
           <label>
@@ -330,11 +372,18 @@ export default function LivePanel({ snapshot, refresh, reset }: Props) {
             {button("Deliver new list", () =>
               action("Deliver", { name: "deliver" }),
             )}
+          </div>
+          <div className="live-row" role="group" aria-label="Node connectivity">
             {nodes.map((n) => (
               <button
                 key={n.id}
-                className="button button-small button-light"
+                className="button button-small node-toggle"
                 aria-pressed={n.state === "offline"}
+                title={
+                  n.state === "offline"
+                    ? `${n.id} gets no new lists. Press to reconnect it.`
+                    : `Cut ${n.id} off so it stops receiving lists.`
+                }
                 onClick={() =>
                   action(n.id, {
                     name: "set_offline",
@@ -343,9 +392,13 @@ export default function LivePanel({ snapshot, refresh, reset }: Props) {
                   })
                 }
               >
+                <span
+                  className={`dot dot-${n.state === "offline" ? "off" : "on"}`}
+                  aria-hidden="true"
+                />
                 {n.state === "offline"
                   ? `Bring ${n.id} online`
-                  : `${n.id} offline`}
+                  : `Take ${n.id} offline`}
               </button>
             ))}
           </div>
@@ -383,12 +436,30 @@ export default function LivePanel({ snapshot, refresh, reset }: Props) {
             options={plain(ASSETS)}
             onChange={setAsset}
           />
+          <Pick
+            label="Grant lasts"
+            value={grantEnds}
+            options={GRANT_ENDS}
+            onChange={setGrantEnds}
+          />
           <div className="live-row">
             {button("Grant with approval", () =>
-              action("Grant", { name: "grant", actor, asset, approved: true }),
+              action("Grant", {
+                name: "grant",
+                actor,
+                asset,
+                approved: true,
+                ...(grantEnds ? { expires_in: Number(grantEnds) } : {}),
+              }),
             )}
             {button("Grant without approval", () =>
-              action("Grant", { name: "grant", actor, asset, approved: false }),
+              action("Grant", {
+                name: "grant",
+                actor,
+                asset,
+                approved: false,
+                ...(grantEnds ? { expires_in: Number(grantEnds) } : {}),
+              }),
             )}
             {button("Remove grant", () =>
               action("Remove grant", { name: "ungrant", actor, asset }),
@@ -407,7 +478,10 @@ export default function LivePanel({ snapshot, refresh, reset }: Props) {
           </div>
           <p className="live-note">
             Grants and revocations reach nodes with the next delivered list. A
-            restore re-applies revocations made after the backup.
+            grant with an end is refused by every node once it ends, even before
+            a new list arrives; an approved grant ends with its approval (1
+            hour) at the latest. A restore re-applies revocations made after the
+            backup.
           </p>
         </fieldset>
 
@@ -494,8 +568,9 @@ export default function LivePanel({ snapshot, refresh, reset }: Props) {
           <label>
             Alert ID to review
             <input
-              value={alertId || snapshot.alerts[0]?.id || ""}
+              value={reviewed}
               onChange={(e) => setAlertId(e.target.value)}
+              placeholder="No alerts yet: run the detector"
               maxLength={200}
             />
           </label>
@@ -506,14 +581,20 @@ export default function LivePanel({ snapshot, refresh, reset }: Props) {
               options={plain(["approve", "reject"])}
               onChange={setVerdict}
             />
-            {button("Sign decision as reviewer-ana", () =>
-              action("Review", {
-                name: "review",
-                alert_id: alertId || snapshot.alerts[0]?.id || "",
-                verdict,
-                reason: "reviewed in the console",
-              }),
-            )}
+            <button
+              className="button button-small"
+              disabled={!reviewed}
+              onClick={() =>
+                action("Review", {
+                  name: "review",
+                  alert_id: reviewed,
+                  verdict,
+                  reason: "reviewed in the console",
+                })
+              }
+            >
+              Sign decision as reviewer-ana
+            </button>
           </div>
           <p className="live-note">
             Each caller signs with its own ML-DSA-65 key. A user may act only as
@@ -592,6 +673,16 @@ export default function LivePanel({ snapshot, refresh, reset }: Props) {
           Start over
         </button>
       </div>
+      {history.length > 1 && (
+        <ol className="live-history" aria-label="Recent actions, newest first">
+          {history.slice(1).map((item) => (
+            <li key={item.id} className={item.ok ? "" : "bad"}>
+              <time>{item.at}</time>
+              <span>{item.text}</span>
+            </li>
+          ))}
+        </ol>
+      )}
       <Results rows={rows} />
     </section>
   );

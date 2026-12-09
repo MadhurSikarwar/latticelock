@@ -113,7 +113,11 @@ export function summarize(raw: Record<string, unknown>, done = "Done"): string {
 
 export function createBridge(fetcher: Fetcher = fetch) {
   return {
-    async health(): Promise<{ ok: boolean; started: boolean; mode: BridgeMode }> {
+    async health(): Promise<{
+      ok: boolean;
+      started: boolean;
+      mode: BridgeMode;
+    }> {
       const raw = asObject(await call(fetcher, "/health"));
       const mode = MODES.find((m) => m === raw.mode) ?? "demo"; // older bridges send no mode
       return { ok: raw.ok === true, started: raw.started === true, mode };

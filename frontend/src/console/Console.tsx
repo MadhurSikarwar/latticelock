@@ -6,7 +6,7 @@ import {
   type Snapshot,
 } from "../snapshot.ts";
 import { SAMPLE_NAME, sampleSnapshot } from "../lib/sample.ts";
-import { bridge } from "../lib/api.ts";
+import { bridge, BridgeError, type BridgeMode } from "../lib/api.ts";
 import Charts from "./Charts.tsx";
 import Inspector, { type Inspected } from "./Inspector.tsx";
 import LivePanel from "./LivePanel.tsx";
@@ -200,6 +200,22 @@ function Records({
   );
 }
 
+/** Why the console cannot drive a bridge that only accepts signed callers. */
+const GATED: Record<Exclude<BridgeMode, "demo">, string> = {
+  "gateway-only":
+    "This bridge runs in gateway-only mode: every view and every change needs a request signed by an enrolled caller, and this page holds no caller keys. Send signed requests with python tools/gateway_client.py send (see the README), or start a demo bridge without --gateway-only.",
+  production:
+    "This bridge runs in production mode: every view and every change needs a request signed by an enrolled caller, and this page holds no caller keys. Send signed requests with python tools/gateway_client.py send (see the README).",
+};
+
+/** When a grant ends, read against the source's clock (the simulated clock when live). */
+function grantEnd(expiresAt: string | undefined, now: string): string | null {
+  if (!expiresAt) return null;
+  return Date.parse(expiresAt) <= Date.parse(now)
+    ? "ended, nodes refuse it"
+    : `until ${formatDate(expiresAt)}`;
+}
+
 export default function Console() {
   const [tab, setTab] = useState<Tab>(routeTab);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
@@ -209,6 +225,8 @@ export default function Console() {
   const [lost, setLost] = useState(false);
   const [filename, setFilename] = useState("");
   const [error, setError] = useState("");
+  // What failed: an import, or connecting to the bridge (shown before the message).
+  const [errorTitle, setErrorTitle] = useState("Import failed.");
   const [notice, setNotice] = useState("");
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("all");
@@ -279,6 +297,7 @@ export default function Console() {
     setError("");
     try {
       const health = await bridge.health();
+      if (health.mode !== "demo") throw new BridgeError(GATED[health.mode]);
       if (fresh || !health.started) await bridge.start();
       const next = await bridge.snapshot();
       if (version !== importVersion.current) return;
@@ -291,7 +310,10 @@ export default function Console() {
       resetFilters();
       setNotice("Connected to the local backend.");
     } catch (e) {
-      if (version === importVersion.current) setError((e as Error).message);
+      if (version === importVersion.current) {
+        setErrorTitle("Could not connect.");
+        setError((e as Error).message);
+      }
     }
     setConnecting(false);
   }
@@ -314,7 +336,10 @@ export default function Console() {
         "Snapshot imported. Contents have not been independently verified.",
       );
     } catch (e) {
-      if (version === importVersion.current) setError((e as Error).message);
+      if (version === importVersion.current) {
+        setErrorTitle("Import failed.");
+        setError((e as Error).message);
+      }
     }
     if (file.current) file.current.value = "";
   }
@@ -483,11 +508,21 @@ export default function Console() {
         />
       ) : (
         <div className="empty">
-          <h3>{snapshot ? "No matching records" : "Nothing loaded yet"}</h3>
+          <h3>
+            {!snapshot
+              ? "Nothing loaded yet"
+              : source.length === 0
+                ? "No records yet"
+                : "No matching records"}
+          </h3>
           <p>
-            {snapshot
-              ? "Change the search or filter, or load a snapshot that has these records."
-              : "Connect to the local backend bridge, drop a snapshot file on this page, or look around with invented records."}
+            {!snapshot
+              ? "Connect to the local backend bridge, drop a snapshot file on this page, or look around with invented records."
+              : source.length > 0
+                ? "Change the search or filter to see more."
+                : live
+                  ? "Nothing of this kind has happened in this world yet. Use the backend controls on the Overview, for example read a file, and it appears here."
+                  : "This snapshot has no records of this kind."}
           </p>
           {!snapshot && (
             <div className="empty-actions">
@@ -668,7 +703,7 @@ export default function Console() {
           {error && (
             <div className="import-error" role="alert">
               <p>
-                <strong>Import failed.</strong> {error}
+                <strong>{errorTitle}</strong> {error}
                 {snapshot && " The previous snapshot is still shown."}
               </p>
               <button
@@ -751,21 +786,38 @@ export default function Console() {
                       </p>
                     ) : (
                       <ul className="grant-list">
-                        {snapshot.grants.map((g) => (
-                          <li key={`${g.actor}/${g.asset}`}>
-                            <strong>{g.actor}</strong> may read{" "}
-                            <strong>{g.asset}</strong>
-                            <span
-                              className={
-                                g.approvalId ? "grant-ok" : "grant-none"
-                              }
-                            >
-                              {g.approvalId
-                                ? `approval ${g.approvalId}`
-                                : "no approval on record"}
-                            </span>
-                          </li>
-                        ))}
+                        {snapshot.grants.map((g) => {
+                          const end = grantEnd(
+                            g.expiresAt,
+                            snapshot.clock ?? snapshot.capturedAt,
+                          );
+                          return (
+                            <li key={`${g.actor}/${g.asset}`}>
+                              <strong>{g.actor}</strong> may read{" "}
+                              <strong>{g.asset}</strong>
+                              <span
+                                className={
+                                  g.approvalId ? "grant-ok" : "grant-none"
+                                }
+                              >
+                                {g.approvalId
+                                  ? `approval ${g.approvalId}`
+                                  : "no approval on record"}
+                              </span>
+                              {end && (
+                                <small
+                                  className={
+                                    end.startsWith("ended")
+                                      ? "grant-end grant-ended"
+                                      : "grant-end"
+                                  }
+                                >
+                                  {end}
+                                </small>
+                              )}
+                            </li>
+                          );
+                        })}
                       </ul>
                     )}
                   </section>
