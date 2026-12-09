@@ -300,3 +300,66 @@ class RotationAcrossNodes(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ApprovalsAndExpiry(Base):
+    """Temporary sharing is enforced by the nodes, and a cited approval must really cover the grant."""
+
+    def test_a_grant_ends_at_its_expiry_on_the_node(self):
+        self.authority.grant("noor", "file-a", NOW + 1, expires_at=NOW + 20)
+        self.sync(NOW + 2)
+        self.assert_rule(self.ask(self.noor, "file-a", NOW + 3), "NODE-ALLOW-GRANT")
+        # Same, still fresh list: the node refuses on its own, without waiting for a new one.
+        self.assert_rule(self.ask(self.noor, "file-a", NOW + 21), "NODE-GRANT-EXPIRED")
+
+    def test_an_expired_grant_is_left_out_of_new_lists(self):
+        self.authority.grant("noor", "file-a", NOW + 1, expires_at=NOW + 20)
+        self.assertEqual(len(self.authority.issue_list(NOW + 19)["body"]["grants"]), 1)
+        self.assertEqual(self.authority.issue_list(NOW + 21)["body"]["grants"], [])
+
+    def test_a_grant_without_expiry_is_unchanged(self):
+        self.authority.grant("noor", "file-a", NOW + 1)
+        self.assertEqual(self.authority.issue_list(NOW + 2)["body"]["grants"],
+                         [{"actor": "noor", "asset": "file-a", "approval_id": ""}])
+
+    def test_a_recorded_approval_must_match_and_caps_the_grant(self):
+        self.authority.approve("chg-1", "noor", "file-a", NOW, expires_at=NOW + 30, approved_by="lead")
+        for actor, asset, at in (("eve", "file-a", NOW + 1), ("noor", "file-b", NOW + 1), ("noor", "file-a", NOW + 30)):
+            with self.assertRaises(NodeError):
+                self.authority.grant(actor, asset, at, approval_id="chg-1")
+        self.authority.grant("noor", "file-a", NOW + 1, approval_id="chg-1", expires_at=NOW + 999)
+        grant = self.authority.issue_list(NOW + 2)["body"]["grants"][0]
+        self.assertEqual((grant["approval_id"], grant["valid_from"], grant["expires_at"]), ("chg-1", NOW, NOW + 30))
+
+    def test_an_approval_that_starts_later_cannot_be_used_yet(self):
+        self.authority.approve("chg-4", "noor", "file-a", NOW, valid_from=NOW + 10, expires_at=NOW + 30)
+        with self.assertRaises(NodeError):
+            self.authority.grant("noor", "file-a", NOW + 1, approval_id="chg-4")
+        self.authority.grant("noor", "file-a", NOW + 11, approval_id="chg-4")
+
+    def test_require_approval_refuses_a_grant_without_a_recorded_approval(self):
+        authority = Authority.create(self.root / "strict", self.signer, MemoryLog(), freshness=T, skew=S,
+                                     require_approval=True)
+        with self.assertRaises(NodeError):
+            authority.grant("noor", "file-a", NOW)
+        with self.assertRaises(NodeError):
+            authority.grant("noor", "file-a", NOW, approval_id="not-recorded")
+        authority.approve("chg-2", "noor", "file-a", NOW, expires_at=NOW + 60)
+        authority.grant("noor", "file-a", NOW + 1, approval_id="chg-2")
+
+    def test_approvals_are_logged_once_and_ids_are_unique(self):
+        self.authority.approve("chg-3", "noor", "file-a", NOW, expires_at=NOW + 60, approved_by="lead")
+        with self.assertRaises(NodeError):
+            self.authority.approve("chg-3", "noor", "file-a", NOW, expires_at=NOW + 60)
+        with self.assertRaises(NodeError):
+            self.authority.approve("chg-5", "noor", "file-a", NOW, expires_at=NOW)  # empty window
+        entries = [e for e in self.authority_log.entries if e["rule"] == "PERM-APPROVE"]
+        self.assertEqual(len(entries), 1)
+        self.assertEqual((entries[0]["detail"]["subject"], entries[0]["detail"]["approved_by"]), ("noor", "lead"))
+
+    def test_a_malformed_expiry_in_a_list_is_not_in_force(self):
+        from t4.node.request import grant_in_force
+
+        self.assertFalse(grant_in_force({"expires_at": "soon"}, NOW))
+        self.assertFalse(grant_in_force({"valid_from": NOW + 5}, NOW))
+        self.assertTrue(grant_in_force({}, NOW))

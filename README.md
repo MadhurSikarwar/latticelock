@@ -144,7 +144,7 @@ From the console's **Backend controls** you can reach every backend feature:
 |---|---|
 | Adapter | `read`, `protected_read` (the proof is checked like an independent client), `revoke`, `audit`, `setup` again (optionally disabling an actor) |
 | Node layer | Signed requests (optionally altered after signing), device revocation, revoking one key version, key rotation, enrolment, list delivery, taking a node offline, moving the clock |
-| Authority | Grants with or without an approval, grant removal, revoking an actor on every device, backup and restore through the vault |
+| Authority | Grants with or without an approval (a recorded approval must match the actor, asset and time window, and caps the grant), temporary grants that every node ends on time (`NODE-GRANT-EXPIRED`), grant removal, revoking an actor on every device, backup and restore through the vault |
 | Gateway | Requests signed by enrolled callers (user, admin, reviewer) pass `t4.gateway` before reaching the adapter: wrong key, replay, a user acting as someone else, or a role without the operation are refused; a reviewer signs approve or reject for an alert, and the signed decision is re-verified |
 | Messages | The optional demo layer: an encrypted, signed message, then the same message replayed |
 | Operator | Archive a log's finished segment, explain a request ID from every log, list alerts, pin every log, verify against the pins, run the detector on our own verified logs, health (`t4.consistency`, `t4.storage_status`), and editing a synthetic log on disk to show the edit being caught |

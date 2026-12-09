@@ -808,3 +808,26 @@ def test_connections_over_the_cap_get_503(ws, monkeypatch):
     finally:
         server.shutdown()
         server.server_close()
+
+
+# -- temporary sharing: the nodes end a grant on time; an approval caps it -------------------------
+
+
+def test_a_temporary_grant_ends_on_the_nodes(ws):
+    act(ws, name="grant", actor="noor", asset="plan", expires_in=30)
+    act(ws, name="deliver")
+    ask = dict(name="request", device_id="noor-tablet", node_id="node-a", asset="plan")
+    assert act(ws, **ask)["rule"] == "NODE-ALLOW-GRANT"
+    act(ws, name="advance", seconds=31)  # the delivered list is still fresh: the node decides alone
+    assert act(ws, **ask)["rule"] == "NODE-GRANT-EXPIRED"
+    act(ws, name="deliver")
+    assert act(ws, **ask)["rule"] == "NODE-NOT-PERMITTED"  # and new lists leave it out
+
+
+def test_an_approved_grant_ends_with_its_approval(ws):
+    summary = act(ws, name="grant", actor="noor", asset="plan", approved=True)["summary"]
+    assert "until the approval ends" in summary
+    grant = ws.authority.issue_list(ws.now())["body"]["grants"][0]
+    assert grant["approval_id"] == "chg-1" and grant["expires_at"] == pytest.approx(ws.now() + 3600, abs=5)
+    with pytest.raises(BridgeError):
+        act(ws, name="grant", actor="noor", asset="plan", expires_in=-1)

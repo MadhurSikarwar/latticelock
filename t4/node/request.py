@@ -100,10 +100,25 @@ def _evaluate_rule(node: Node, record: dict, body: dict, signature: bytes, messa
         return "NODE-NOT-PERMITTED", True
     if record["owners"][body["asset"]] == body["actor"]:
         return "NODE-ALLOW-OWNER", True
-    if any(grant["actor"] == body["actor"] and grant["asset"] == body["asset"]
-           for grant in current["grants"]):
+    matching = [grant for grant in current["grants"]
+                if grant["actor"] == body["actor"] and grant["asset"] == body["asset"]]
+    if any(grant_in_force(grant, now) for grant in matching):
         return "NODE-ALLOW-GRANT", True
+    if matching:
+        return "NODE-GRANT-EXPIRED", True  # outside its valid_from/expires_at window
     return "NODE-NOT-PERMITTED", True
+
+
+def grant_in_force(grant: dict, now: float) -> bool:
+    """A grant applies from ``valid_from`` until (not including) ``expires_at``, when present.
+
+    A value that is not a number makes the grant not apply (fail closed).
+    """
+    start, end = grant.get("valid_from"), grant.get("expires_at")
+    for value in (start, end):
+        if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))):
+            return False
+    return (start is None or start <= now) and (end is None or now < end)
 
 
 def _decide(node: Node, signed: Any, now: float) -> tuple[Decision, str | None]:

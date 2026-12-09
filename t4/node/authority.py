@@ -60,8 +60,12 @@ class Authority:
     @classmethod
     def create(cls, directory: str | Path, signer: Signer, log: KeyLog, *,
                freshness: float = 60.0, skew: float = 2.0,
-               vault: dict[str, str] | None = None) -> "Authority":
-        """``freshness`` is T and ``skew`` is s. ``vault`` names the backup vault."""
+               vault: dict[str, str] | None = None, require_approval: bool = False) -> "Authority":
+        """``freshness`` is T and ``skew`` is s. ``vault`` names the backup vault.
+
+        ``require_approval``: every grant must cite an approval recorded with ``approve`` (without
+        it, a grant may carry a free-form approval ID or none, and the detector flags it).
+        """
         if check_time(freshness) <= 0:
             raise NodeError("T must be positive")
         check_time(skew)
@@ -69,7 +73,8 @@ class Authority:
         FileStore.create(directory, {RECORD: {
             "pk": b64e(pk), "sk": b64e(sk), "T": freshness, "s": skew, "vault": vault,
             "list_seq": 0, "last_issued_at": 0, "devices": {},
-            "revoked_devices": {}, "revoked_actors": {}, "grants": {}}})
+            "revoked_devices": {}, "revoked_actors": {}, "grants": {},
+            "approvals": {}, "require_approval": bool(require_approval)}})
         return cls(directory, signer, log)
 
     def _record(self) -> dict:
@@ -317,23 +322,71 @@ class Authority:
 
     # -- permission grants  ----------------------------------------
 
+    def approve(self, approval_id: str, actor: str, asset: str, now: float, *, expires_at: float,
+                valid_from: float | None = None, approved_by: str = "authority") -> None:
+        """Record an approval: ``actor`` may be granted read access to ``asset`` from
+        ``valid_from`` (default ``now``) until ``expires_at``. Logged once (``PERM-APPROVE``);
+        an approval ID is used for one approval only. A grant that cites it must match it."""
+        check_text(approval_id)
+        check_text(actor)
+        check_text(asset)
+        check_text(approved_by)
+        check_time(now)
+        start = check_time(now if valid_from is None else valid_from)
+        if check_time(expires_at) <= start:
+            raise NodeError("an approval must end after it starts")
+        self._try_reconcile()
+        with self.store.locked() as txn:
+            record = require_record(txn.get(RECORD), "authority")
+            approvals = record.setdefault("approvals", {})
+            if approval_id in approvals:
+                raise NodeError("approval ID already used")
+            approvals[approval_id] = {"actor": actor, "asset": asset, "valid_from": start,
+                                      "expires_at": expires_at, "approved_by": approved_by}
+            self._event("approve", asset, "PERM-APPROVE", {
+                "subject": actor, "approval_id": approval_id, "approved_by": approved_by,
+                "valid_from": repr(float(start)), "expires_at": repr(float(expires_at))},
+                identity=["approve", approval_id])
+            txn.put(RECORD, record)
+
     def grant(self, actor: str, asset: str, now: float, *, approval_id: str = "",
-              granted_by: str = "authority") -> None:
-        """Give an actor read access. A grant without an approval ID is allowed
-        here on purpose: spotting it is the detector's job."""
+              granted_by: str = "authority", expires_at: float | None = None) -> None:
+        """Give an actor read access, until ``expires_at`` if given (nodes enforce it).
+
+        A grant that cites an approval recorded with ``approve`` must match its actor and asset,
+        be made inside its validity window, and ends when the approval ends at the latest. With
+        ``require_approval`` set, a grant without such an approval is refused. Otherwise a grant
+        without an approval, or with one recorded elsewhere, is allowed on purpose: spotting it is
+        the detector's job.
+        """
         check_text(actor)
         check_text(asset)
         check_text(granted_by)
         check_time(now)
         if approval_id:
             check_text(approval_id)
+        if expires_at is not None and check_time(expires_at) <= now:
+            raise NodeError("a grant must end in the future")
         self._try_reconcile()
         with self.store.locked() as txn:
             record = require_record(txn.get(RECORD), "authority")
             if actor in record["revoked_actors"]:
                 raise NodeError("actor is revoked")
+            approval = record.get("approvals", {}).get(approval_id) if approval_id else None
+            valid_from = None
+            if approval is not None:
+                if (approval["actor"], approval["asset"]) != (actor, asset):
+                    raise NodeError("the approval does not cover this actor and asset")
+                if not approval["valid_from"] <= now < approval["expires_at"]:
+                    raise NodeError("the approval is not valid now")
+                valid_from = approval["valid_from"]
+                expires_at = approval["expires_at"] if expires_at is None else min(expires_at, approval["expires_at"])
+            elif record.get("require_approval"):
+                raise NodeError("a grant needs a recorded approval")
             key = grant_key(actor, asset)
-            record["grants"][key] = {"actor": actor, "asset": asset, "approval_id": approval_id}
+            record["grants"][key] = {"actor": actor, "asset": asset, "approval_id": approval_id,
+                                     **({"valid_from": valid_from} if valid_from is not None else {}),
+                                     **({"expires_at": expires_at} if expires_at is not None else {})}
             # Each (actor, asset) pair has its own grant counter, saved with the state. The log entry
             # is written first, so a crash before the save leaves the counter unchanged and a retry
             # logs the same entry once, even if other grants were made in between. A later,
@@ -342,7 +395,8 @@ class Authority:
             number = int(counts.get(key, 0)) + 1
             counts[key] = number
             self._event("grant", asset, "PERM-GRANT", {
-                "subject": actor, "approval_id": approval_id, "granted_by": granted_by},
+                "subject": actor, "approval_id": approval_id, "granted_by": granted_by,
+                **({"expires_at": repr(float(expires_at))} if expires_at is not None else {})},
                 identity=["grant", actor, asset, approval_id, number])
             txn.put(RECORD, record)
 
@@ -392,7 +446,9 @@ class Authority:
                     "devices": devices,
                     "revoked_devices": sorted(record["revoked_devices"]),
                     "revoked_actors": sorted(record["revoked_actors"]),
-                    "grants": [record["grants"][key] for key in sorted(record["grants"])]}
+                    # An ended grant is left out (the nodes also refuse it on their own).
+                    "grants": [record["grants"][key] for key in sorted(record["grants"])
+                               if record["grants"][key].get("expires_at", issued_at + 1) > issued_at]}
             txn.put(RECORD, record)
             sk = b64d(record["sk"])
         return signed_envelope(self.signer, sk, body)

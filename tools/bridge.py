@@ -580,20 +580,33 @@ class Workspace:
                            "Nodes enforce it once they receive the next list."}
 
     def grant(self, body: dict) -> dict:
+        """Grant read access; ``approved`` records an approval first, ``expires_in`` (seconds) ends it."""
         actor, asset = self._actor(body.get("actor")), self._asset(body.get("asset"))
+        expires_in = body.get("expires_in")
+        if expires_in is not None and (isinstance(expires_in, bool) or not isinstance(expires_in, (int, float))
+                                       or not 0 < expires_in <= MAX_ADVANCE_SECONDS):
+            raise BridgeError("bad_expires_in")
+        moment = self.now()
+        expires_at = moment + float(expires_in) if expires_in is not None else None
         approval_id = ""
         if body.get("approved") is True:
             approval_id = f"chg-{len(self.approvals) + 1}"
-            now = datetime.fromtimestamp(self.now(), timezone.utc)
+            now = datetime.fromtimestamp(moment, timezone.utc)
             self.approvals[approval_id] = {
                 "approval_id": approval_id, "approved_by": APPROVER, "subject": actor,
                 "operation": "grant_role", "role": f"read:{asset}",
                 "scope": [f"{node_id}/{asset}" for node_id in NODES],
                 "valid_from_utc": (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "valid_until_utc": (now + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")}
-        self.authority.grant(actor, asset, self.now(), approval_id=approval_id, granted_by=APPROVER)
+            # The same window is recorded in the authority, which checks the grant against it.
+            self.authority.approve(approval_id, actor, asset, moment, valid_from=moment - 3600,
+                                   expires_at=moment + 3600, approved_by=APPROVER)
+        self.authority.grant(actor, asset, moment, approval_id=approval_id, granted_by=APPROVER,
+                             expires_at=expires_at)
         how = f"with approval {approval_id}" if approval_id else "with no approval on record"
-        return {"summary": f"{actor} may now read {asset} ({how}). Deliver a list so the nodes learn it."}
+        until = ("until the approval ends, in 1 h" if approval_id and expires_at is None else
+                 f"for {float(expires_in):g} s" if expires_at is not None else "with no end")
+        return {"summary": f"{actor} may now read {asset} ({how}, {until}). Deliver a list so the nodes learn it."}
 
     def revoke_key(self, body: dict) -> dict:
         """Revoke the key version the device signs with now (not the whole device)."""
