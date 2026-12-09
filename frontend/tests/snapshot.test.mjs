@@ -140,3 +140,14 @@ test("a device with no usable key is a valid, distinct state", () => {
   const device = { id: "d", owner: "o", keyVersion: 2, state: "no-usable-key" };
   assert.equal(parse({ ...empty(), devices: [device] }).devices[0].state, "no-usable-key");
 });
+
+test("a grant may carry the time it ends", () => {
+  const result = parse({
+    ...empty(),
+    grants: [{ actor: "noor", asset: "plan", expiresAt: "2026-11-26T09:00:00.000Z" }],
+  });
+  assert.equal(result.grants[0].expiresAt, "2026-11-26T09:00:00.000Z");
+  assert.throws(() =>
+    parse({ ...empty(), grants: [{ actor: "noor", asset: "plan", expiresAt: "soon" }] }),
+  );
+});

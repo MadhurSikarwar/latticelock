@@ -265,6 +265,11 @@ class Workspace:
         if self._own_base:
             shutil.rmtree(self.base, ignore_errors=True)
 
+    @property
+    def mode(self) -> str:
+        """What the console may do: everything (demo), or nothing without a signed caller."""
+        return "production" if self.production else "gateway-only" if self.gateway_only else "demo"
+
     def start_request(self) -> dict:
         """The HTTP lifecycle route must respect the same boundary as other mutations."""
         if self.gateway_only:
@@ -1279,7 +1284,8 @@ class Workspace:
             verifications.extend(self.checks)
             audit.sort(key=lambda row: row["timestamp"])
             grants = [{"actor": grant["actor"], "asset": grant["asset"],
-                       **({"approvalId": grant["approval_id"]} if grant.get("approval_id") else {})}
+                       **({"approvalId": grant["approval_id"]} if grant.get("approval_id") else {}),
+                       **({"expiresAt": iso(grant["expires_at"])} if grant.get("expires_at") is not None else {})}
                       for _key, grant in sorted(authority["grants"].items())]
             reviews = self.gateway.review_status()
             alerts = []
@@ -1410,7 +1416,7 @@ def make_handler(workspace: Workspace, static: Path | None, allowed_hosts: set[s
         def do_GET(self) -> None:  # noqa: N802
             path = self.path.split("?", 1)[0]
             if path == "/api/health":
-                self.guarded(lambda: {"ok": True, "started": workspace.started})
+                self.guarded(lambda: {"ok": True, "started": workspace.started, "mode": workspace.mode})
             elif path == "/api/snapshot":
                 self.guarded(workspace.snapshot_request)
             elif path.startswith("/api/"):

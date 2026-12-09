@@ -73,9 +73,15 @@ export interface ActionResult {
 const text = (value: unknown) =>
   typeof value === "string" || typeof value === "number" ? String(value) : "";
 
-/** Turn a bridge reply into one line. Only known fields are shown. */
-export function summarize(raw: Record<string, unknown>): string {
+/** How much the console may do: "demo" allows everything; the others need signed callers. */
+export type BridgeMode = "demo" | "gateway-only" | "production";
+const MODES: readonly BridgeMode[] = ["demo", "gateway-only", "production"];
+
+/** Turn a bridge reply into one line. Only known fields are shown. ``done`` names an empty reply. */
+export function summarize(raw: Record<string, unknown>, done = "Done"): string {
   if (typeof raw.summary === "string") return raw.summary;
+  if (raw.audit === "pending")
+    return `${done}. Its audit entry is still waiting to be written; it is already in force.`;
   if (typeof raw.decision === "string")
     return [
       raw.decision.toUpperCase(),
@@ -102,14 +108,15 @@ export function summarize(raw: Record<string, unknown>): string {
   if (typeof raw.node_id === "string" && typeof raw.offline === "boolean")
     return `${raw.node_id} is ${raw.offline ? "offline" : "online"}`;
   if (typeof raw.error === "string") return raw.error.replaceAll("_", " ");
-  return "Done";
+  return done;
 }
 
 export function createBridge(fetcher: Fetcher = fetch) {
   return {
-    async health(): Promise<{ ok: boolean; started: boolean }> {
+    async health(): Promise<{ ok: boolean; started: boolean; mode: BridgeMode }> {
       const raw = asObject(await call(fetcher, "/health"));
-      return { ok: raw.ok === true, started: raw.started === true };
+      const mode = MODES.find((m) => m === raw.mode) ?? "demo"; // older bridges send no mode
+      return { ok: raw.ok === true, started: raw.started === true, mode };
     },
     async start(): Promise<void> {
       await call(fetcher, "/start", {});
@@ -124,9 +131,12 @@ export function createBridge(fetcher: Fetcher = fetch) {
         );
       }
     },
-    async adapter(request: Record<string, unknown>): Promise<ActionResult> {
+    async adapter(
+      request: Record<string, unknown>,
+      done?: string,
+    ): Promise<ActionResult> {
       const raw = asObject(await call(fetcher, "/adapter", request));
-      return { summary: summarize(raw), raw };
+      return { summary: summarize(raw, done), raw };
     },
     async action(request: Record<string, unknown>): Promise<ActionResult> {
       const raw = asObject(await call(fetcher, "/action", request));

@@ -34,6 +34,8 @@ export interface Grant {
   asset: string;
   /** The change approval it cites; absent when none is on record. */
   approvalId?: string;
+  /** When the grant ends (ISO 8601); absent for a grant with no end. Nodes enforce it. */
+  expiresAt?: string;
 }
 /** An alert recorded in one of the signed logs. */
 export interface AlertRecord {
@@ -189,6 +191,9 @@ export function parseSnapshot(text: string): Snapshot {
             ...(g.approvalId === undefined
               ? {}
               : { approvalId: str(g.approvalId, "approvalId") }),
+            ...(g.expiresAt === undefined
+              ? {}
+              : { expiresAt: date(g.expiresAt, "expiresAt") }),
           })),
     alerts:
       input.alerts === undefined

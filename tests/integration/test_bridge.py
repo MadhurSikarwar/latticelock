@@ -215,7 +215,7 @@ JSON = {"Content-Type": "application/json"}
 
 def test_http_serves_snapshot_actions_and_the_built_page(http_server):
     status, headers, data = fetch(http_server, "GET", "/api/health")
-    assert status == 200 and json.loads(data) == {"ok": True, "started": True}
+    assert status == 200 and json.loads(data) == {"ok": True, "started": True, "mode": "demo"}
     assert "Access-Control-Allow-Origin" not in headers  # no CORS: other sites cannot read answers
     assert headers["Cache-Control"] == "no-store" and "Content-Security-Policy" in headers
     status, _, data = fetch(http_server, "GET", "/api/snapshot")
@@ -927,3 +927,15 @@ def test_a_malformed_signed_request_is_refused_not_an_error(tmp_path):
     ws, _keys = _production(tmp_path, ("ops", "admin", None))
     for signed in ({"body": ["not", "an", "object"]}, "text", None, {"body": {"caller": 5}}):
         assert ws.submit_signed({"signed": signed})["reply"] == {"error": "refused"}
+
+
+
+def test_the_console_learns_the_bridge_mode_and_when_grants_end(ws, tmp_path):
+    assert ws.mode == "demo"
+    act(ws, name="grant", actor="noor", asset="plan", expires_in=60)
+    grant = ws.snapshot()["grants"][0]
+    assert grant["actor"] == "noor" and grant["expiresAt"].endswith("Z")
+    _keys, public = _caller_keys(tmp_path, "ops")
+    gated = Workspace(tmp_path / "g", pins_root=tmp_path / "pins", gateway_only=True,
+                      callers=[("ops", "admin", None, public["ops"])])
+    assert gated.mode == "gateway-only"

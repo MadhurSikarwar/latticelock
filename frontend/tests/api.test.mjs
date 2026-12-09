@@ -88,7 +88,7 @@ test("a reply that is not a JSON object is refused", async () => {
 test("health reports whether the world is started", async () => {
   assert.deepEqual(
     await createBridge(reply(200, { ok: true, started: false })).health(),
-    { ok: true, started: false },
+    { ok: true, started: false, mode: "demo" },
   );
 });
 
@@ -107,4 +107,18 @@ test("summaries only use known fields", () => {
     "node-c is offline",
   );
   assert.equal(summarize({ secret: "never shown" }), "Done");
+});
+
+test("health reports the bridge mode, demo when an older bridge does not say", async () => {
+  const gated = await createBridge(reply(200, { ok: true, started: true, mode: "gateway-only" })).health();
+  assert.equal(gated.mode, "gateway-only");
+  const older = await createBridge(reply(200, { ok: true, started: true })).health();
+  assert.equal(older.mode, "demo");
+  const odd = await createBridge(reply(200, { ok: true, started: true, mode: "root" })).health();
+  assert.equal(odd.mode, "demo");
+});
+
+test("a change whose audit entry is still queued says so", () => {
+  assert.match(summarize({ audit: "pending" }), /audit entry is still waiting/);
+  assert.equal(summarize({}, "maya revoked in the adapter"), "maya revoked in the adapter");
 });
