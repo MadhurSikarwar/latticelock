@@ -631,3 +631,60 @@ def test_secure_start_without_keystore_refuses_before_creating_state(tmp_path, m
         workspace.start()
     assert not (workspace.base / "adapter-state").exists()
     assert not (workspace.base / "live-key.wrapped").exists()
+
+
+# -- pins are an administrative write; gateway audit backlog is visible -----------------------------
+
+
+def _caller_keys(tmp_path, *names):
+    import json as _json
+
+    from tools import gateway_client
+
+    keys, public = {}, {}
+    for name in names:
+        keys[name] = tmp_path / f"{name}.key.json"
+        gateway_client.keygen(keys[name])
+        public[name] = bytes.fromhex(_json.loads(keys[name].read_text())["public_key"])
+    return keys, public
+
+
+def test_gateway_only_mode_creates_pins_only_for_a_signed_admin(tmp_path):
+    from tools import gateway_client
+
+    keys, public = _caller_keys(tmp_path, "ops", "maya-cli")
+    ws = Workspace(tmp_path / "w", pins_root=tmp_path / "pins", gateway_only=True,
+                   callers=[("ops", "admin", None, public["ops"]), ("maya-cli", "user", "maya", public["maya-cli"])])
+    ws.start()
+    with pytest.raises(BridgeError) as error:
+        ws.act({"name": "pin"})
+    assert error.value.status == 403
+    assert not ws.pins_dir.exists() or not any(ws.pins_dir.iterdir())
+
+    def send(caller, op, body):
+        signed = gateway_client.signed_request(keys[caller], caller, op, body, now=ws.now())
+        return ws.submit_signed({"signed": signed})
+
+    assert send("maya-cli", "pin", {})["rule"] == "GW-NOT-PERMITTED"
+    result = send("ops", "pin", {})
+    assert result["rule"] == "GW-FORWARDED" and "error" not in result["reply"]
+    assert (ws.pins_dir / "gateway.json").is_file()
+
+
+def test_health_shows_gateway_audit_entries_that_are_still_waiting(ws):
+    class Down:
+        def __getattr__(self, name):
+            def fail(*args, **kwargs):
+                raise OSError("audit log unavailable")
+            return fail
+
+    real = ws.gateway.log
+    ws.gateway.log = Down()
+    try:
+        assert ws.gateway.revoke_caller("noor-app") is False
+        row = {r["check"]: r for r in act(ws, name="health")["rows"]}["Gateway audit logging"]
+        assert row["result"] == "degraded" and row["why"].startswith("1 ")
+    finally:
+        ws.gateway.log = real
+    assert ws.gateway.flush_audit() is True
+    assert {r["check"]: r for r in act(ws, name="health")["rows"]}["Gateway audit logging"]["result"] == "ok"

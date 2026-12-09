@@ -77,7 +77,8 @@ DEVICES = (("maya-phone", "maya"), ("noor-tablet", "noor"), ("eve-laptop", "eve"
 NODES = ("node-a", "node-b", "node-c")
 APPROVER = "ops-lead"
 # In gateway-only mode the console may still read and check; it may not change anything directly.
-READ_ONLY_ACTIONS = frozenset({"explain", "alerts", "verify", "health", "pin"})
+# Creating or advancing a pin writes trusted checkpoints: an administrative operation (signed "pin").
+READ_ONLY_ACTIONS = frozenset({"explain", "alerts", "verify", "health"})
 # Gateway callers the bridge plays (it holds their keys, as their client apps would).
 GATEWAY_CALLERS = (("maya-app", "user", "maya"), ("noor-app", "user", "noor"),
                    ("ops-console", "admin", None), ("reviewer-ana", "reviewer", None))
@@ -790,11 +791,15 @@ class Workspace:
 
         consistent = check(self.state)
         storage = report(self.state)
+        gateway_pending = self.gateway.pending_audit()
         good = consistent.get("checked") and not consistent.get("problems")
         rows = [{"check": "State matches the audit log", "result": "ok" if good else "PROBLEM",
                  "why": "; ".join(consistent.get("problems", []))[:300]},
                 {"check": "Audit logging", "result": storage["audit_logging"],
                  "why": f"{storage['pending_audit_entries']} entries waiting to be written"},
+                {"check": "Gateway audit logging", "result": "degraded" if gateway_pending else "ok",
+                 "why": f"{gateway_pending} caller revocation or key change entries waiting to be written"
+                        " (already in force)"},
                 {"check": "State file", "result": f"{storage['state_file_bytes']} bytes",
                  "why": ("SQLite; limited by available disk space" if storage["storage_backend"] == "sqlite" else
                          f"{storage['state_limit_used_percent']}% of the write limit")},
@@ -868,7 +873,7 @@ class Workspace:
         authority = {"grant": self.grant, "ungrant": self.ungrant, "revoke_device": self.revoke_device,
                      "revoke_actor": self.revoke_actor, "revoke_key": self.revoke_key, "enroll": self.enroll,
                      "backup": self.backup, "restore": self.restore, "rotate": self.rotate,
-                     "session_message": self.session_message}
+                     "session_message": self.session_message, "pin": self.pin}
         if op not in authority:
             return {"error": "unsupported_operation"}
         try:

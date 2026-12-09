@@ -49,7 +49,7 @@ REQUEST_TYPE = "gateway-request"
 REQUEST_FIELDS = frozenset({"type", "caller", "op", "body", "nonce", "issued_at"})
 DECISION_TYPE = "review-decision"
 AUTHORITY_OPS = frozenset({"grant", "ungrant", "revoke_device", "revoke_actor", "revoke_key", "enroll",
-                           "backup", "restore", "rotate", "session_message"})
+                           "backup", "restore", "rotate", "session_message", "pin"})
 ROLES = {
     "user": frozenset({"read", "protected_read", "audit"}),
     # Adapter administration and every authority command go through the same signed checks.
