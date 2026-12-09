@@ -831,3 +831,99 @@ def test_an_approved_grant_ends_with_its_approval(ws):
     assert grant["approval_id"] == "chg-1" and grant["expires_at"] == pytest.approx(ws.now() + 3600, abs=5)
     with pytest.raises(BridgeError):
         act(ws, name="grant", actor="noor", asset="plan", expires_in=-1)
+
+
+# -- production mode: authenticated everywhere, no demo identities, no reset, two-person grants ------
+
+
+def _production(tmp_path, *names_roles):
+    names = [name for name, _role, _actor in names_roles]
+    keys, public = _caller_keys(tmp_path, *names)
+    callers = [(name, role, actor, public[name]) for name, role, actor in names_roles]
+    ws = Workspace(tmp_path / "w", pins_root=tmp_path / "pins", production=True, callers=callers)
+    ws.start()
+    return ws, keys
+
+
+def test_production_mode_needs_an_admin_that_holds_its_own_key(tmp_path):
+    _keys, public = _caller_keys(tmp_path, "maya-cli")
+    for callers in ([], [("maya-cli", "user", "maya", public["maya-cli"])]):
+        with pytest.raises(BridgeError) as error:
+            Workspace(tmp_path / f"w{len(callers)}", pins_root=tmp_path / "pins", production=True, callers=callers)
+        assert error.value.label == "production_mode_needs_an_enrolled_admin"
+
+
+def test_production_mode_has_no_demo_callers_and_no_direct_routes(tmp_path):
+    ws, _keys = _production(tmp_path, ("ops", "admin", None))
+    assert ws.gateway_only and ws.gateway_keys == {}
+    from t4.audit.log import AuditLog
+
+    enrolled = {e["target"] for e in AuditLog(tmp_path / "w" / "logs" / "gateway", None).entries()
+                if e["rule"] == "GW-ENROLL"}
+    assert enrolled == {"ops"}
+    for closed in (lambda: ws.act({"name": "tamper", "log": "gateway"}), lambda: ws.act({"name": "advance", "seconds": 5}),
+                   lambda: ws.start_request(), lambda: ws.snapshot_request(),
+                   lambda: ws.call_adapter({"op": "setup"})):
+        with pytest.raises(BridgeError) as error:
+            closed()
+        assert error.value.status == 403
+
+
+def test_production_mode_never_runs_setup_again(tmp_path):
+    from tools import gateway_client
+
+    ws, keys = _production(tmp_path, ("ops", "admin", None))
+
+    def send(op, body):
+        return ws.submit_signed({"signed": gateway_client.signed_request(keys["ops"], "ops", op, body, now=ws.now())})
+
+    assert "error" not in send("revoke", {"actor": "eve"})["reply"]
+    reply = send("setup", {"owners": {"plan": "maya"}, "contents": {"plan": "x"}, "disabled": [], "key_material": "0" * 32})
+    assert reply["reply"] == {"error": "setup_is_closed_in_production_mode"}
+    assert ws.adapter({"op": "read", "actor": "eve", "asset": "notes", "request_id": "p1"}) == {"decision": "deny"}
+
+
+def test_production_grants_need_an_approval_from_another_admin(tmp_path):
+    from tools import gateway_client
+
+    ws, keys = _production(tmp_path, ("ops", "admin", None), ("lead", "admin", None))
+
+    def send(caller, op, body):
+        signed = gateway_client.signed_request(keys[caller], caller, op, body, now=ws.now())
+        return ws.submit_signed({"signed": signed})["reply"]
+
+    assert "error" in send("ops", "grant", {"actor": "noor", "asset": "plan"})
+    assert "error" in send("ops", "grant", {"actor": "noor", "asset": "plan", "approved": True})
+    assert "error" not in send("lead", "approve", {"approval_id": "chg-9", "actor": "noor", "asset": "plan",
+                                                   "expires_in": 600})
+    assert send("lead", "grant", {"actor": "noor", "asset": "plan", "approval_id": "chg-9"}) == {
+        "error": "an_approval_cannot_be_used_by_its_approver"}
+    assert "error" not in send("ops", "grant", {"actor": "noor", "asset": "plan", "approval_id": "chg-9"})
+    assert "error" not in send("ops", "deliver", {})
+    # A device's own signed request to a node (not a bridge route): the grant reached the nodes.
+    reply = ws.signed_request({"device_id": "noor-tablet", "node_id": "node-a", "asset": "plan"})
+    assert reply["rule"] == "NODE-ALLOW-GRANT"
+
+
+def test_production_mode_survives_a_restart(tmp_path):
+    ws, _keys = _production(tmp_path, ("ops", "admin", None))
+    ws.close()
+    again = Workspace(tmp_path / "w", pins_root=tmp_path / "pins", resume=True)
+    assert again.production and again.gateway_only
+
+
+def test_production_mode_cannot_be_switched_on_for_an_existing_demo_workspace(tmp_path):
+    ws = Workspace(tmp_path / "w", pins_root=tmp_path / "pins")
+    ws.start()
+    ws.close()
+    _keys, public = _caller_keys(tmp_path, "ops")
+    with pytest.raises(BridgeError) as error:
+        Workspace(tmp_path / "w", pins_root=tmp_path / "pins", resume=True, production=True,
+                  callers=[("ops", "admin", None, public["ops"])])
+    assert error.value.label == "production_mode_needs_a_new_workspace"
+
+
+def test_a_malformed_signed_request_is_refused_not_an_error(tmp_path):
+    ws, _keys = _production(tmp_path, ("ops", "admin", None))
+    for signed in ({"body": ["not", "an", "object"]}, "text", None, {"body": {"caller": 5}}):
+        assert ws.submit_signed({"signed": signed})["reply"] == {"error": "refused"}

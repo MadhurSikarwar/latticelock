@@ -35,9 +35,12 @@ Safety, stated plainly:
     is refused from the headers, before any body is read or parsed. Every connection has a
     15 s socket deadline and at most 32 are served at once (more get 503). Adapter errors return
     a fixed label, never stderr, request data, keys or contents.
-  * It is NOT an authentication layer. The adapter decides permission from the actor it is given
-    (see the README's limits section), and so does this bridge: anyone who can reach this port can act as any
-    actor. Run it on a developer machine, never on a shared host or a public interface.
+  * By default it is NOT an authentication layer. The adapter decides permission from the actor it is
+    given (see the README's limits section), and so does this bridge: anyone who can reach this port can
+    act as any actor, or reset the world. Run it on a developer machine, never on a shared host or a
+    public interface. ``--gateway-only`` closes every direct route (changes and views alike) so only
+    requests signed by enrolled callers get through; ``--production`` adds no bridge-held demo callers,
+    no second adapter setup and two-person approved grants. Transport is still plain HTTP on 127.0.0.1.
   * Everything lives in a temporary directory outside the repository and holds synthetic data.
     This file is demo tooling and is not part of the judged runtime (check_all.py does not scan it).
 """
@@ -122,10 +125,16 @@ class Workspace:
     def __init__(self, base: Path | None = None, freshness: float = 60.0, skew: float = 2.0,
                  pins_root: Path | None = None, *, gateway_only: bool = False, secure: bool = False,
                  callers: list[tuple[str, str, str | None, bytes]] | None = None,
-                 resume: bool = False) -> None:
+                 resume: bool = False, production: bool = False) -> None:
         # gateway_only: every change must arrive as a request signed by an enrolled caller
         # (POST /api/gateway); the direct adapter and authority routes are closed.
-        self.gateway_only = gateway_only
+        # production: gateway_only, plus no demo callers whose keys the bridge holds, no second
+        # adapter setup, grants only with an approval recorded by a different caller.
+        self.production = production
+        self.gateway_only = gateway_only or production
+        if production and not resume and not any(role == "admin" for _name, role, _actor, _key in callers or []):
+            raise BridgeError("production_mode_needs_an_enrolled_admin")
+        self.current_caller: str | None = None  # the verified caller of the gateway request being served
         self.secure = secure  # encrypted live state and backups with OS-wrapped keys, or refuse
         # Callers enrolled from the command line with THEIR OWN public keys (they keep the secret).
         self.external_callers = list(callers or [])
@@ -167,7 +176,7 @@ class Workspace:
                 "skew": self.skew, "offset": self.offset, "offline": sorted(self.offline),
                 "started_at": self.started_at, "approvals": self.approvals,
                 "contents": self.contents, "devices": sorted(self.devices),
-                "gateway_only": self.gateway_only, "secure": self.secure,
+                "gateway_only": self.gateway_only, "secure": self.secure, "production": self.production,
                 # Secret keys only when the metadata is encrypted (secure mode). A plaintext
                 # workspace keeps public keys; on resume its demo callers get new keys.
                 **({"gateway_keys": {k: [v.hex() for v in values] for k, values in self.gateway_keys.items()},
@@ -198,7 +207,11 @@ class Workspace:
         if not saved or saved.get("version") != 1:
             raise BridgeError("unsupported_workspace_metadata")
         # A restart cannot silently weaken the saved deployment policy.
-        self.gateway_only = self.gateway_only or saved["gateway_only"]
+        if self.production and not saved.get("production", False):
+            # Its demo callers (keys held by the bridge) and approval-free authority would remain.
+            raise BridgeError("production_mode_needs_a_new_workspace")
+        self.production = saved.get("production", False)
+        self.gateway_only = self.gateway_only or saved["gateway_only"] or self.production
         self.secure = self.secure or saved["secure"]
         if self.secure and not (self.base / "live-key.wrapped").exists():
             raise BridgeError("workspace_needs_offline_encryption_migration")
@@ -317,7 +330,7 @@ class Workspace:
                                       key_unwrap=keystore.unwrap if wrap else None)
             self.authority = Authority.create(self.base / "authority", self.signer, open_log(logs / "authority"),
                                               freshness=self.freshness, skew=self.skew,
-                                              vault=self.vault.location())
+                                              vault=self.vault.location(), require_approval=self.production)
             self.nodes = {nid: Node.provision(self.base / nid, self.signer, open_log(logs / nid), node_id=nid,
                                               authority_pk=self.authority.public_key, owners=OWNERS,
                                               contents=CONTENTS, freshness=self.freshness, skew=self.skew)
@@ -332,7 +345,7 @@ class Workspace:
 
             self.gateway = Gateway.create(self.base / "gateway", self.signer, open_log(logs / "gateway"))
             self.gateway_keys, self.gateway_last, self.gateway_retired = {}, None, {}
-            for caller, role, actor in GATEWAY_CALLERS:
+            for caller, role, actor in () if self.production else GATEWAY_CALLERS:
                 public_key, secret_key = self.signer.sig_keygen()
                 self.gateway.enroll(caller, role, public_key, actor=actor)
                 self.gateway_keys[caller] = (public_key, secret_key)
@@ -579,17 +592,47 @@ class Workspace:
         return {"summary": f"Authority revoked {actor} on every device (effective {iso(at)}). "
                            "Nodes enforce it once they receive the next list."}
 
-    def grant(self, body: dict) -> dict:
-        """Grant read access; ``approved`` records an approval first, ``expires_in`` (seconds) ends it."""
+    def approve(self, body: dict) -> dict:
+        """Record an approval for a later grant (signed ``approve``; in production, by another admin)."""
+        approval_id = body.get("approval_id")
+        if not isinstance(approval_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", approval_id):
+            raise BridgeError("bad_approval_id")
         actor, asset = self._actor(body.get("actor")), self._asset(body.get("asset"))
+        expires_in = body.get("expires_in")
+        if isinstance(expires_in, bool) or not isinstance(expires_in, (int, float)) or not 0 < expires_in <= MAX_ADVANCE_SECONDS:
+            raise BridgeError("bad_expires_in")
+        moment, approver = self.now(), self.current_caller or APPROVER
+        self.authority.approve(approval_id, actor, asset, moment, expires_at=moment + float(expires_in),
+                               approved_by=approver)
+        start = datetime.fromtimestamp(moment, timezone.utc)
+        self.approvals[approval_id] = {  # the detector's approval list, same window
+            "approval_id": approval_id, "approved_by": approver, "subject": actor,
+            "operation": "grant_role", "role": f"read:{asset}", "scope": [f"{node_id}/{asset}" for node_id in NODES],
+            "valid_from_utc": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "valid_until_utc": (start + timedelta(seconds=float(expires_in))).strftime("%Y-%m-%dT%H:%M:%SZ")}
+        return {"summary": f"Approval {approval_id} recorded: {actor} may be granted {asset} for {float(expires_in):g} s."}
+
+    def grant(self, body: dict) -> dict:
+        """Grant read access; ``approved`` records an approval first, ``expires_in`` (seconds) ends it,
+        ``approval_id`` cites one recorded earlier with ``approve``."""
+        actor, asset = self._actor(body.get("actor")), self._asset(body.get("asset"))
+        cited = body.get("approval_id")
+        if cited is not None and not isinstance(cited, str):
+            raise BridgeError("bad_approval_id")
+        if self.production:
+            if body.get("approved") is True:
+                raise BridgeError("production_mode_needs_a_recorded_approval")
+            recorded = self.authority._record().get("approvals", {}).get(cited or "")
+            if recorded is not None and recorded["approved_by"] == self.current_caller:
+                raise BridgeError("an_approval_cannot_be_used_by_its_approver")
         expires_in = body.get("expires_in")
         if expires_in is not None and (isinstance(expires_in, bool) or not isinstance(expires_in, (int, float))
                                        or not 0 < expires_in <= MAX_ADVANCE_SECONDS):
             raise BridgeError("bad_expires_in")
         moment = self.now()
         expires_at = moment + float(expires_in) if expires_in is not None else None
-        approval_id = ""
-        if body.get("approved") is True:
+        approval_id = cited or ""
+        if not cited and body.get("approved") is True:
             approval_id = f"chg-{len(self.approvals) + 1}"
             now = datetime.fromtimestamp(moment, timezone.utc)
             self.approvals[approval_id] = {
@@ -905,6 +948,8 @@ class Workspace:
     def gateway_dispatch(self, request: dict) -> dict:
         """What a verified gateway request may reach: the adapter, a view, or one authority command."""
         op = request.get("op")
+        if op == "setup" and self.production:
+            return {"error": "setup_is_closed_in_production_mode"}  # a second setup clears revocations
         if op in ADAPTER_OPS:
             return self.adapter(request)
         views = {"snapshot": lambda _request: self.snapshot(), "alerts": self.alerts, "explain": self.explain,
@@ -919,7 +964,8 @@ class Workspace:
         authority = {"grant": self.grant, "ungrant": self.ungrant, "revoke_device": self.revoke_device,
                      "revoke_actor": self.revoke_actor, "revoke_key": self.revoke_key, "enroll": self.enroll,
                      "backup": self.backup, "restore": self.restore, "rotate": self.rotate,
-                     "session_message": self.session_message, "pin": self.pin}
+                     "session_message": self.session_message, "pin": self.pin,
+                     "approve": self.approve, "deliver": self.deliver_action}
         if op not in authority:
             return {"error": "unsupported_operation"}
         try:
@@ -936,8 +982,15 @@ class Workspace:
 
         with self.lock:
             self.need_started()
-            reply = self.gateway.handle(body.get("signed"), self.now(), self.gateway_dispatch, self.alert_evidence,
-                                        self.request_owner)
+            signed = body.get("signed")
+            # Read only by operations the gateway forwards, i.e. after it verified this caller.
+            inner = signed.get("body") if isinstance(signed, dict) else None
+            self.current_caller = inner.get("caller") if isinstance(inner, dict) else None
+            try:
+                reply = self.gateway.handle(signed, self.now(), self.gateway_dispatch, self.alert_evidence,
+                                            self.request_owner)
+            finally:
+                self.current_caller = None
             self._save_workspace()
             rule = AuditLog(self.base / "logs" / "gateway", None).entries()[-1]["rule"]
         return {"reply": reply, "rule": rule}
@@ -1452,8 +1505,10 @@ class BoundedHTTPServer(ThreadingHTTPServer):
 
 
 def serve(port: int, static: Path | None, base: Path | None, start: bool, pins_root: Path | None = None,
-          gateway_only: bool = False, callers: list | None = None, secure: bool = False, resume: bool = False) -> int:
-    workspace = Workspace(base, pins_root=pins_root, gateway_only=gateway_only, callers=callers, secure=secure, resume=resume)
+          gateway_only: bool = False, callers: list | None = None, secure: bool = False, resume: bool = False,
+          production: bool = False) -> int:
+    workspace = Workspace(base, pins_root=pins_root, gateway_only=gateway_only, callers=callers, secure=secure,
+                          resume=resume, production=production)
     server = BoundedHTTPServer(("127.0.0.1", port), make_handler(
         workspace, static, {f"127.0.0.1:{port}", f"localhost:{port}"}))
     try:
@@ -1487,6 +1542,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="encrypt live state, private keys and backups with OS-keystore-protected keys")
     parser.add_argument("--gateway-only", action="store_true",
                         help="close the direct adapter and authority routes; changes only via POST /api/gateway")
+    parser.add_argument("--production", action="store_true",
+                        help="--gateway-only, and no demo callers held by the bridge, no second adapter setup, "
+                             "grants only with an approval recorded by another caller; needs an --enroll-caller admin")
     parser.add_argument("--enroll-caller", action="append", default=[], metavar="NAME:ROLE[:ACTOR]=PUBKEY_FILE",
                         help="enroll a caller with its own public key file (from tools/gateway_client.py keygen)")
     args = parser.parse_args(argv)
@@ -1503,7 +1561,8 @@ def main(argv: list[str] | None = None) -> int:
     static = Path(args.static)
     return serve(args.port, static if static.is_dir() else None,
                  Path(args.workspace) if args.workspace else None, not args.no_start,
-                 Path(args.pins_dir) if args.pins_dir else None, args.gateway_only, callers, args.secure, args.resume)
+                 Path(args.pins_dir) if args.pins_dir else None, args.gateway_only, callers, args.secure, args.resume,
+                 args.production)
 
 
 if __name__ == "__main__":

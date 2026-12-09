@@ -57,7 +57,7 @@ REQUEST_TYPE = "gateway-request"
 REQUEST_FIELDS = frozenset({"type", "caller", "op", "body", "nonce", "issued_at"})
 DECISION_TYPE = "review-decision"
 AUTHORITY_OPS = frozenset({"grant", "ungrant", "revoke_device", "revoke_actor", "revoke_key", "enroll",
-                           "backup", "restore", "rotate", "session_message", "pin"})
+                           "backup", "restore", "rotate", "session_message", "pin", "approve", "deliver"})
 # Read-only views of identities, assets, decisions and security events: never unauthenticated.
 MONITOR_OPS = frozenset({"snapshot", "alerts", "explain", "verify", "health"})
 ROLES = {
