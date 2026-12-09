@@ -134,3 +134,65 @@ def test_admin_can_rotate_but_user_cannot(world):
     assert reply == {'forwarded': 'rotate'}
     world['send']('maya-app', 'rotate', {'device_id': 'maya-phone'}, nonce='rotation-user')
     assert rules(world)[-1] == 'GW-NOT-PERMITTED'
+
+
+class _BrokenLog:
+    """The real log, except that writing fails while ``down`` is set (disk full, lost lock, ...)."""
+
+    def __init__(self, real):
+        self.real, self.down = real, True
+
+    def __getattr__(self, name):
+        attr = getattr(self.real, name)
+        if name in ("append", "append_once", "alert") and self.down:
+            def fail(*args, **kwargs):
+                raise OSError("audit log unavailable")
+            return fail
+        return attr
+
+
+def _with_broken_log(world, tmp_path):
+    broken = _BrokenLog(open_log(world["log"]))
+    return Gateway(tmp_path / "gw", world["signer"], broken), broken
+
+
+def test_revocation_holds_when_the_audit_log_fails_and_is_logged_once_it_recovers(world, tmp_path):
+    gateway, broken = _with_broken_log(world, tmp_path)
+    assert gateway.revoke_caller("maya-app") is False  # applied, audit entry pending
+    assert gateway.pending_audit() == 1
+    broken.down = False
+    reply, _ = world["send"]("maya-app", "read", {"actor": "maya", "asset": "plan", "request_id": "r1"})
+    assert reply == {"error": "refused"} and world["forwarded"] == []
+    assert rules(world)[-2:] == ["GW-REVOKE-CALLER", "GW-CALLER-REVOKED"]
+    assert gateway.pending_audit() == 0
+    world["send"]("maya-app", "read", {"actor": "maya", "asset": "plan", "request_id": "r2"}, nonce="n2")
+    assert rules(world).count("GW-REVOKE-CALLER") == 1
+
+
+def test_key_rotation_holds_when_the_audit_log_fails(world, tmp_path):
+    gateway, broken = _with_broken_log(world, tmp_path)
+    new_pk, new_sk = world["signer"].sig_keygen()
+    assert gateway.rotate_caller("maya-app", new_pk) is False
+    broken.down = False
+    reply, _ = world["send"]("maya-app", "read", {"actor": "maya", "asset": "plan", "request_id": "r1"}, nonce="old")
+    assert reply == {"error": "refused"} and rules(world)[-2:] == ["GW-ROTATE-CALLER", "GW-BAD-SIGNATURE"]
+    reply, _ = world["send"]("maya-app", "read", {"actor": "maya", "asset": "plan", "request_id": "r2"},
+                             nonce="new", key=new_sk)
+    assert reply == {"forwarded": "read"}
+
+
+def test_requests_are_refused_while_a_pending_revocation_cannot_be_logged(world, tmp_path):
+    gateway, broken = _with_broken_log(world, tmp_path)
+    gateway.revoke_caller("ops")
+    signed = sign_request(world["signer"], world["keys"]["maya-app"][1], caller="maya-app", op="read",
+                          body={"actor": "maya", "asset": "plan", "request_id": "r1"}, nonce="n1", issued_at=NOW)
+    assert gateway.handle(signed, NOW, lambda r: {"ok": True}) == {"error": "refused"}
+    assert gateway.pending_audit() == 1
+
+
+def test_revocation_and_rotation_report_a_written_audit_entry(world):
+    assert world["gateway"].revoke_caller("ana") is True
+    new_pk, _ = world["signer"].sig_keygen()
+    assert world["gateway"].rotate_caller("maya-app", new_pk) is True
+    assert world["gateway"].pending_audit() == 0
+    assert rules(world)[-2:] == ["GW-REVOKE-CALLER", "GW-ROTATE-CALLER"]

@@ -82,21 +82,29 @@ class Gateway:
 
     # -- enrolment ------------------------------------------------------------
 
-    def revoke_caller(self, caller: str) -> None:
-        """Refuse every later request from this caller (logged; cannot be undone, enroll a new name)."""
+    def revoke_caller(self, caller: str) -> bool:
+        """Refuse every later request from this caller (logged; cannot be undone, enroll a new name).
+
+        The revocation is saved first, with its audit entry queued in the same commit, so a failing
+        audit log can never leave the caller enabled. Returns True if the entry was also written,
+        False if it is still pending (it is written by the next request or call that can log).
+        """
         with self.store.locked() as txn:
             record = require_record(txn.get(RECORD), "gateway")
             entry = record["callers"].get(caller)
             if entry is None:
                 raise NodeError("unknown caller")
             entry["revoked"] = True
-            self.log.append(actor="gateway", action="revoke_caller", target=caller, decision="allow",
-                            rule="GW-REVOKE-CALLER", request_id=f"revoke-{hashlib.sha256(caller.encode()).hexdigest()[:32]}",
-                            detail={})
+            _queue(record, action="revoke_caller", target=caller, rule="GW-REVOKE-CALLER",
+                   request_id=f"revoke-{hashlib.sha256(caller.encode()).hexdigest()[:32]}")
             txn.put(RECORD, record)
+        return self.flush_audit()
 
-    def rotate_caller(self, caller: str, public_key: bytes) -> None:
-        """Replace a caller's key: requests signed with the old key are refused from now on."""
+    def rotate_caller(self, caller: str, public_key: bytes) -> bool:
+        """Replace a caller's key: requests signed with the old key are refused from now on.
+
+        Saved before it is logged, like ``revoke_caller``; returns whether the entry was written.
+        """
         with self.store.locked() as txn:
             record = require_record(txn.get(RECORD), "gateway")
             entry = record["callers"].get(caller)
@@ -105,10 +113,36 @@ class Gateway:
             if any(other["public_key"] == b64e(public_key) for other in record["callers"].values()):
                 raise NodeError("public key already used")
             entry["public_key"] = b64e(public_key)
-            self.log.append(actor="gateway", action="rotate_caller", target=caller, decision="allow",
-                            rule="GW-ROTATE-CALLER", request_id=f"rotate-{hashlib.sha256(public_key).hexdigest()[:32]}",
-                            detail={})
+            _queue(record, action="rotate_caller", target=caller, rule="GW-ROTATE-CALLER",
+                   request_id=f"rotate-{hashlib.sha256(public_key).hexdigest()[:32]}")
             txn.put(RECORD, record)
+        return self.flush_audit()
+
+    def flush_audit(self) -> bool:
+        """Write queued administrative audit entries. Returns True when none remain. Never raises."""
+        try:
+            with self.store.locked() as txn:
+                record = require_record(txn.get(RECORD), "gateway")
+                if record.get("pending_audit"):
+                    self._flush(record)  # on failure nothing commits; append_once makes the retry safe
+                    txn.put(RECORD, record)
+                return True
+        except Exception:  # noqa: BLE001 - the change is already saved; the entry stays queued
+            return False
+
+    def pending_audit(self) -> int:
+        """How many administrative audit entries are saved but not yet written to the log."""
+        with self.store.locked() as txn:
+            return len(require_record(txn.get(RECORD), "gateway").get("pending_audit", []))
+
+    def _flush(self, record: dict) -> None:
+        """Write the queue oldest first, each exactly once (``append_once``); raise on failure."""
+        pending = record.get("pending_audit", [])
+        write = getattr(self.log, "append_once", None)
+        write = write if callable(write) else self.log.append
+        while pending:
+            write(actor="gateway", decision="allow", detail={}, **pending[0])
+            pending.pop(0)
 
     def enroll(self, caller: str, role: str, public_key: bytes, *, actor: str | None = None) -> None:
         """Register a caller's public key and role. A user is bound to exactly one actor."""
@@ -145,6 +179,11 @@ class Gateway:
             check_time(now)
             with self.store.locked() as txn:
                 record = require_record(txn.get(RECORD), "gateway")
+                if record.get("pending_audit"):
+                    # Administrative changes are already in force; their entries go into the log
+                    # before this request's. If they still cannot be written, refuse (fail closed).
+                    self._flush(record)
+                    txn.put(RECORD, record)
                 rule, body, signature = self._judge(record, signed, now)
                 if rule == "GW-OK" and body["op"] == "decide":
                     rule = self._judge_decision(record, body["body"], alert_lookup)
@@ -240,6 +279,11 @@ class Gateway:
             record = require_record(txn.get(RECORD), "gateway")
         return {alert: {"status": "conflict" if len(set(r["verdicts"])) > 1 else r["verdicts"][0],
                         "reviewers": list(r["reviewers"])} for alert, r in record.get("reviews", {}).items()}
+
+
+def _queue(record: dict, **entry: str) -> None:
+    """Queue an administrative audit entry in the same commit as the change it records."""
+    record.setdefault("pending_audit", []).append(entry)
 
 
 def _valid_decision(decision: Mapping[str, Any]) -> bool:
