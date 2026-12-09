@@ -31,8 +31,10 @@ Safety, stated plainly:
   * It binds to 127.0.0.1 only and refuses a request whose Host header is not the address it
     listens on (DNS rebinding) or whose Origin is another site. It sends no CORS headers, so a web
     page on another origin cannot read its answers.
-  * Request bodies are capped at 1 MiB and must be JSON. Adapter errors return a fixed label,
-    never stderr, request data, keys or contents.
+  * Request bodies are capped at 1 MiB and must be JSON. A foreign Host/Origin or an unknown route
+    is refused from the headers, before any body is read or parsed. Every connection has a
+    15 s socket deadline and at most 32 are served at once (more get 503). Adapter errors return
+    a fixed label, never stderr, request data, keys or contents.
   * It is NOT an authentication layer. The adapter decides permission from the actor it is given
     (see the README's limits section), and so does this bridge: anyone who can reach this port can act as any
     actor. Run it on a developer machine, never on a shared host or a public interface.
@@ -66,6 +68,11 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 MAX_BODY = 1024 * 1024
+REQUEST_TIMEOUT = 15.0  # seconds a connection may take to send its request line, headers or body
+MAX_CONNECTIONS = 32  # connections served at once; more are answered 503 straight away
+_BUSY = b'{"error": "busy"}'
+BUSY_REPLY = (b"HTTP/1.0 503 Service Unavailable\r\nContent-Type: application/json\r\n"
+              b"Content-Length: " + str(len(_BUSY)).encode() + b"\r\nConnection: close\r\n\r\n" + _BUSY)
 MAX_AUDIT_ROWS = 5000
 ADAPTER_OPS = frozenset({"setup", "read", "revoke", "audit", "protected_read"})
 NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
@@ -1234,6 +1241,7 @@ def make_handler(workspace: Workspace, static: Path | None, allowed_hosts: set[s
     class Handler(BaseHTTPRequestHandler):
         server_version = "t4-bridge"
         sys_version = ""
+        timeout = REQUEST_TIMEOUT  # socket deadline for every read and write (slow clients are cut off)
 
         def log_message(self, *_args) -> None:  # request lines can carry identifiers: stay quiet
             return
@@ -1275,16 +1283,40 @@ def make_handler(workspace: Workspace, static: Path | None, allowed_hosts: set[s
             if length < 0:
                 self.close_connection = True
                 return BridgeError("length_required", 411)
-            if length > MAX_BODY:
-                remaining = min(length, 8 * MAX_BODY)
-                while remaining > 0:
-                    chunk = self.rfile.read(min(65536, remaining))
-                    if not chunk:
-                        break
-                    remaining -= len(chunk)
+            try:
+                if length > MAX_BODY:
+                    remaining = min(length, 8 * MAX_BODY)
+                    while remaining > 0:
+                        chunk = self.rfile.read(min(65536, remaining))
+                        if not chunk:
+                            break
+                        remaining -= len(chunk)
+                    self.close_connection = True
+                    return BridgeError("body_too_large", 413)
+                return self.rfile.read(length)
+            except (TimeoutError, OSError):
                 self.close_connection = True
-                return BridgeError("body_too_large", 413)
-            return self.rfile.read(length)
+                return BridgeError("request_timeout", 408)
+
+        def refuse_unread(self, status: int, label: str) -> None:
+            """Answer a request decided from its headers. Its body is only read to be thrown away
+            (an unread body can make the OS reset the connection before the answer arrives), and
+            only when it is within the cap; a larger one closes the connection unread."""
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                length = -1
+            self.close_connection = True
+            if 0 < length <= MAX_BODY:
+                try:
+                    while length > 0:
+                        chunk = self.rfile.read(min(65536, length))
+                        if not chunk:
+                            break
+                        length -= len(chunk)
+                except (TimeoutError, OSError):
+                    return
+            self.send_json(status, {"error": label})
 
         def read_json(self, data: bytes) -> dict:
             if self.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
@@ -1322,6 +1354,14 @@ def make_handler(workspace: Workspace, static: Path | None, allowed_hosts: set[s
 
         def do_POST(self) -> None:  # noqa: N802
             path = self.path.split("?", 1)[0]
+            # Admission from the headers alone: a foreign Host/Origin or an unknown route is
+            # refused before any body is read or parsed.
+            if not self.trusted():
+                self.refuse_unread(403, "untrusted_origin")
+                return
+            if path not in ("/api/start", "/api/adapter", "/api/action", "/api/gateway"):
+                self.refuse_unread(404, "not_found")
+                return
             body = self.take_body()
 
             def need() -> dict:
@@ -1364,10 +1404,44 @@ def make_handler(workspace: Workspace, static: Path | None, allowed_hosts: set[s
     return Handler
 
 
+class BoundedHTTPServer(ThreadingHTTPServer):
+    """A threaded server that serves at most ``max_connections`` connections at once.
+
+    A connection over the cap is answered ``503`` and closed at once, without a thread. With the
+    handler's socket timeout this bounds both the threads and the time a client can hold one.
+    """
+
+    daemon_threads = True
+
+    def __init__(self, address, handler, *, max_connections: int = MAX_CONNECTIONS) -> None:
+        super().__init__(address, handler)
+        self._slots = threading.BoundedSemaphore(max_connections)
+
+    def process_request(self, request, client_address) -> None:
+        if not self._slots.acquire(blocking=False):
+            try:
+                request.sendall(BUSY_REPLY)
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+
 def serve(port: int, static: Path | None, base: Path | None, start: bool, pins_root: Path | None = None,
           gateway_only: bool = False, callers: list | None = None, secure: bool = False, resume: bool = False) -> int:
     workspace = Workspace(base, pins_root=pins_root, gateway_only=gateway_only, callers=callers, secure=secure, resume=resume)
-    server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(
+    server = BoundedHTTPServer(("127.0.0.1", port), make_handler(
         workspace, static, {f"127.0.0.1:{port}", f"localhost:{port}"}))
     try:
         if start and not resume:

@@ -741,3 +741,70 @@ def test_an_auditor_cannot_change_anything_through_the_gateway(tmp_path):
     from t4.gateway import ROLES
 
     assert ROLES["auditor"] == frozenset({"snapshot", "alerts", "explain", "verify", "health", "audit"})
+
+
+# -- HTTP resource limits: decide from the headers, time out slow clients, cap connections ---------
+
+
+def _bounded_server(ws, monkeypatch, *, timeout, connections):
+    monkeypatch.setattr(bridge_module, "REQUEST_TIMEOUT", timeout)
+    allowed: set[str] = set()
+    server = bridge_module.BoundedHTTPServer(("127.0.0.1", 0), make_handler(ws, None, allowed),
+                                             max_connections=connections)
+    port = server.server_address[1]
+    allowed.update({f"127.0.0.1:{port}", f"localhost:{port}"})
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, port
+
+
+def _raw(port, data, *, wait=10.0):
+    import socket
+
+    with socket.create_connection(("127.0.0.1", port), timeout=wait) as connection:
+        if data:
+            connection.sendall(data)
+        chunks = []
+        while True:
+            chunk = connection.recv(65536)
+            if not chunk:
+                return b"".join(chunks)
+            chunks.append(chunk)
+
+
+def test_a_foreign_post_is_refused_before_its_body_is_read(http_server):
+    head = (b"POST /api/action HTTP/1.1\r\nHost: evil.example\r\nContent-Type: application/json\r\n"
+            b"Content-Length: 50000000\r\n\r\n")
+    assert _raw(http_server, head).startswith(b"HTTP/1.0 403")  # no 50 MB was waited for or read
+
+
+def test_a_slow_client_is_cut_off(ws, monkeypatch):
+    server, port = _bounded_server(ws, monkeypatch, timeout=0.5, connections=4)
+    try:
+        assert _raw(port, b"GET /api/hea") == b""  # an unfinished request line: closed, no answer
+        head = (f"POST /api/action HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n"
+                f"Content-Length: 100\r\n\r\n{{").encode()
+        assert _raw(port, head).startswith(b"HTTP/1.0 408")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_connections_over_the_cap_get_503(ws, monkeypatch):
+    import socket
+
+    server, port = _bounded_server(ws, monkeypatch, timeout=5.0, connections=2)
+    idle = [socket.create_connection(("127.0.0.1", port), timeout=10) for _ in range(2)]
+    try:
+        assert _raw(port, b"").startswith(b"HTTP/1.0 503")
+    finally:
+        for connection in idle:
+            connection.close()
+    try:
+        for _ in range(50):  # the idle connections' slots come back once they are closed
+            reply = _raw(port, f"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode())
+            if reply.startswith(b"HTTP/1.0 200"):
+                break
+        assert reply.startswith(b"HTTP/1.0 200")
+    finally:
+        server.shutdown()
+        server.server_close()

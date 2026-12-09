@@ -304,3 +304,35 @@ def test_a_user_audits_only_its_own_requests(world):
     assert audit("mine", None, "a4") == {"error": "refused"}  # no way to check: refused
     reply, _ = world["send"]("ops", "audit", {"request_id": "theirs"}, nonce="a5")
     assert reply == {"forwarded": "audit"}  # admins are not limited
+
+
+# -- resource limits: refusals that spent nothing cannot grow the signed log without bound ----------
+
+
+def test_refusals_that_spent_no_nonce_are_logged_up_to_a_budget(world, monkeypatch):
+    import t4.gateway as gateway_module
+
+    monkeypatch.setattr(gateway_module, "DENIAL_LOG_LIMIT", 5)
+    gateway = world["gateway"]
+    for n in range(12):
+        assert gateway.handle({"junk": n}, NOW, lambda r: {}) == {"error": "refused"}
+    assert rules(world).count("GW-MALFORMED") == 5
+    gateway.revoke_caller("ana")  # evidence of changes is always written
+    reply, _ = world["send"]("maya-app", "read", {"actor": "maya", "asset": "plan", "request_id": "r1"})
+    assert reply == {"forwarded": "read"} and rules(world)[-2:] == ["GW-REVOKE-CALLER", "GW-FORWARDED"]
+    later = NOW + gateway_module.RATE_WINDOW + 1
+    assert gateway.handle({"junk": "late"}, later, lambda r: {}) == {"error": "refused"}
+    entries = AuditLog(world["log"], None).entries()
+    summary = [e for e in entries if e["rule"] == "GW-DENIALS-SUPPRESSED"]
+    assert len(summary) == 1 and summary[0]["detail"]["suppressed"] == 7
+    assert entries[-1]["rule"] == "GW-MALFORMED"
+
+
+def test_a_rate_limited_request_spends_no_nonce(world):
+    from t4.gateway import RATE_LIMIT
+
+    for n in range(RATE_LIMIT):
+        world["send"]("maya-app", "read", {"actor": "maya", "asset": "plan", "request_id": f"r{n}"}, nonce=f"n{n}")
+    _, signed = world["send"]("maya-app", "read", {"actor": "maya", "asset": "plan", "request_id": "x"}, nonce="over")
+    assert rules(world)[-1] == "GW-RATE-LIMITED"
+    assert "nonce_key" not in AuditLog(world["log"], None).entries()[-1]["detail"]

@@ -70,6 +70,11 @@ ROLES = {
 }
 RATE_LIMIT = 60  # requests per caller per RATE_WINDOW seconds; above it: GW-RATE-LIMITED
 RATE_WINDOW = 60.0
+# Refusals that spent no nonce (malformed, unknown caller, bad signature, expired, revoked,
+# rate-limited) need no verified caller, so each RATE_WINDOW only this many are logged one by one;
+# the rest are counted in one GW-DENIALS-SUPPRESSED alert. Changes, forwarded requests, decisions
+# and refusals that spent a nonce are always logged.
+DENIAL_LOG_LIMIT = 300
 ACTOR_BOUND_OPS = frozenset({"read", "protected_read"})
 VERDICTS = frozenset({"approve", "reject"})
 MAX_NONCES = 50_000
@@ -276,6 +281,9 @@ class Gateway:
                 op = body["op"] if body else "unknown"
                 spent = _spent_nonce(record, body)  # logged, so an older state copy cannot forget it
                 if rule != "GW-OK":
+                    if not spent and not self._may_log_denial(record, now):
+                        txn.put(RECORD, record)
+                        return dict(REFUSED)
                     self._logged(record, self.log.append(
                         actor=str(caller)[:200], action=str(op)[:64], target="gateway", decision="deny",
                         rule=rule, request_id=request_id, detail=spent))
@@ -312,6 +320,13 @@ class Gateway:
             return "GW-BAD-SIGNATURE", body, signature
         if not -record["s"] <= now - body["issued_at"] <= record["W"]:
             return "GW-EXPIRED", body, signature
+        # Rate limit per caller (verified callers only, so nobody can exhaust another's budget),
+        # before the nonce is spent: a refused request leaves nothing that must be logged.
+        recent = [t for t in record.setdefault("rates", {}).get(body["caller"], []) if now - t < RATE_WINDOW]
+        if len(recent) >= RATE_LIMIT:
+            record["rates"][body["caller"]] = recent
+            return "GW-RATE-LIMITED", body, signature
+        record["rates"][body["caller"]] = recent + [now]
         nonce = hashlib.sha256(canonical([body["caller"], body["nonce"]])).hexdigest()
         record["nonces"] = {key: until for key, until in record["nonces"].items() if until >= now}
         if nonce in record["nonces"]:
@@ -319,12 +334,6 @@ class Gateway:
         if len(record["nonces"]) >= MAX_NONCES:
             return "GW-BUSY", body, signature  # fail closed: forgetting a nonce would allow a replay
         record["nonces"][nonce] = body["issued_at"] + record["W"] + record["s"]
-        # Rate limit per caller (verified callers only, so nobody can exhaust another's budget).
-        recent = [t for t in record.setdefault("rates", {}).get(body["caller"], []) if now - t < RATE_WINDOW]
-        if len(recent) >= RATE_LIMIT:
-            record["rates"][body["caller"]] = recent
-            return "GW-RATE-LIMITED", body, signature
-        record["rates"][body["caller"]] = recent + [now]
         if body["op"] not in ROLES[caller["role"]]:
             return "GW-NOT-PERMITTED", body, signature
         if body["op"] in ACTOR_BOUND_OPS and body["body"].get("actor") != caller["actor"]:
@@ -332,6 +341,24 @@ class Gateway:
         if body["op"] == "decide" and not _valid_decision(body["body"]):
             return "GW-MALFORMED", body, signature
         return "GW-OK", body, signature
+
+    def _may_log_denial(self, record: dict, now: float) -> bool:
+        """Count a refusal that spent no nonce against this window's logging budget."""
+        window = record.get("denials")
+        if window is None or not 0 <= now - window["since"] < RATE_WINDOW:
+            if window and window["suppressed"]:
+                self._logged(record, self.log.alert(
+                    rule="GW-DENIALS-SUPPRESSED", actor="gateway", target="gateway",
+                    explanation=(f"{window['suppressed']} more refused requests that spent no nonce arrived in "
+                                 f"{RATE_WINDOW:.0f} s than the {DENIAL_LOG_LIMIT} logged one by one; they "
+                                 "were refused and only counted here."),
+                    detail={"suppressed": window["suppressed"], "since": json.dumps(window["since"])}))
+            window = record["denials"] = {"since": now, "logged": 0, "suppressed": 0}
+        if window["logged"] >= DENIAL_LOG_LIMIT:
+            window["suppressed"] += 1
+            return False
+        window["logged"] += 1
+        return True
 
     @staticmethod
     def _judge_decision(record: dict, decision: dict, alert_lookup) -> str:
