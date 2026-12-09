@@ -76,9 +76,9 @@ CONTENTS = {"plan": "synthetic plan", "budget": "synthetic budget", "notes": "sy
 DEVICES = (("maya-phone", "maya"), ("noor-tablet", "noor"), ("eve-laptop", "eve"))
 NODES = ("node-a", "node-b", "node-c")
 APPROVER = "ops-lead"
-# In gateway-only mode the console may still read and check; it may not change anything directly.
-# Creating or advancing a pin writes trusted checkpoints: an administrative operation (signed "pin").
-READ_ONLY_ACTIONS = frozenset({"explain", "alerts", "verify", "health"})
+# In gateway-only mode nothing is reachable without a signed request: views of identities, assets,
+# decisions and alerts are gateway ops for the auditor, reviewer and admin roles (t4.gateway.ROLES),
+# and creating or advancing a pin (it writes trusted checkpoints) is an admin op.
 # Gateway callers the bridge plays (it holds their keys, as their client apps would).
 GATEWAY_CALLERS = (("maya-app", "user", "maya"), ("noor-app", "user", "noor"),
                    ("ops-console", "admin", None), ("reviewer-ana", "reviewer", None))
@@ -406,7 +406,7 @@ class Workspace:
         }
         if name not in handlers:
             raise BridgeError("unknown_action")
-        if self.gateway_only and name not in READ_ONLY_ACTIONS:
+        if self.gateway_only:
             raise BridgeError("gateway_only_mode_send_a_signed_request", 403)
         with self.lock:
             self.need_started()
@@ -842,7 +842,7 @@ class Workspace:
                               nonce=secrets.token_hex(16), issued_at=self.now())
         if not wrong_key:
             self.gateway_last = signed  # "replay" re-sends the last genuine request
-        reply = self.gateway.handle(signed, self.now(), self.adapter, self.alert_evidence)
+        reply = self.gateway.handle(signed, self.now(), self.adapter, self.alert_evidence, self.request_owner)
         rule = AuditLog(self.base / "logs" / "gateway", None).entries()[-1]["rule"]
         return reply, rule
 
@@ -865,11 +865,37 @@ class Workspace:
             return None
         return None
 
+    def snapshot_request(self) -> dict:
+        """GET /api/snapshot: unauthenticated only outside gateway-only mode (signed "snapshot" there)."""
+        if self.gateway_only:
+            raise BridgeError("gateway_only_mode_send_a_signed_request", 403)
+        return self.snapshot()
+
+    def request_owner(self, request_id: str) -> str | None:
+        """The actor a read was made as, from the adapter's signed log (``None`` if unknown or unclear)."""
+        from t4.audit.log import AuditLog
+
+        try:
+            actors = {entry["actor"] for entry in AuditLog(self._log_dirs()["adapter"], None).explain(request_id)
+                      if entry["action"] in ("read", "protected_read")}
+        except Exception:  # noqa: BLE001 - a log that cannot be read proves nothing
+            return None
+        return actors.pop() if len(actors) == 1 else None
+
     def gateway_dispatch(self, request: dict) -> dict:
-        """What a verified gateway request may reach: the adapter, or one authority command."""
+        """What a verified gateway request may reach: the adapter, a view, or one authority command."""
         op = request.get("op")
         if op in ADAPTER_OPS:
             return self.adapter(request)
+        views = {"snapshot": lambda _request: self.snapshot(), "alerts": self.alerts, "explain": self.explain,
+                 "verify": self.verify, "health": self.health}
+        if op in views:
+            try:
+                return views[op](request)
+            except BridgeError as error:
+                return {"error": error.label}
+            except Exception:  # noqa: BLE001
+                return {"error": "action_failed"}
         authority = {"grant": self.grant, "ungrant": self.ungrant, "revoke_device": self.revoke_device,
                      "revoke_actor": self.revoke_actor, "revoke_key": self.revoke_key, "enroll": self.enroll,
                      "backup": self.backup, "restore": self.restore, "rotate": self.rotate,
@@ -890,7 +916,8 @@ class Workspace:
 
         with self.lock:
             self.need_started()
-            reply = self.gateway.handle(body.get("signed"), self.now(), self.gateway_dispatch, self.alert_evidence)
+            reply = self.gateway.handle(body.get("signed"), self.now(), self.gateway_dispatch, self.alert_evidence,
+                                        self.request_owner)
             self._save_workspace()
             rule = AuditLog(self.base / "logs" / "gateway", None).entries()[-1]["rule"]
         return {"reply": reply, "rule": rule}
@@ -1287,7 +1314,7 @@ def make_handler(workspace: Workspace, static: Path | None, allowed_hosts: set[s
             if path == "/api/health":
                 self.guarded(lambda: {"ok": True, "started": workspace.started})
             elif path == "/api/snapshot":
-                self.guarded(workspace.snapshot)
+                self.guarded(workspace.snapshot_request)
             elif path.startswith("/api/"):
                 self.send_json(404, {"error": "not_found"})
             else:

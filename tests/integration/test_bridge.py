@@ -499,7 +499,9 @@ def test_gateway_only_mode_with_a_caller_held_key(tmp_path):
         with pytest.raises(BridgeError) as error:
             closed()
         assert error.value.status == 403
-    assert ws.act({"name": "verify"})["rows"]
+    with pytest.raises(BridgeError) as error:  # monitoring is authenticated too (signed "verify")
+        ws.act({"name": "verify"})
+    assert error.value.status == 403
     now = ws.now()
 
     def send(key, caller, op, body):
@@ -688,3 +690,54 @@ def test_health_shows_gateway_audit_entries_that_are_still_waiting(ws):
         ws.gateway.log = real
     assert ws.gateway.flush_audit() is True
     assert {r["check"]: r for r in act(ws, name="health")["rows"]}["Gateway audit logging"]["result"] == "ok"
+
+
+# -- gateway-only monitoring: authenticated by role, users see only their own requests ---------------
+
+
+def test_gateway_only_monitoring_needs_a_signed_caller_with_the_right_role(tmp_path):
+    from tools import gateway_client
+
+    keys, public = _caller_keys(tmp_path, "ops", "maya-cli", "noor-cli", "watch", "rev")
+    ws = Workspace(tmp_path / "w", pins_root=tmp_path / "pins", gateway_only=True,
+                   callers=[("ops", "admin", None, public["ops"]), ("maya-cli", "user", "maya", public["maya-cli"]),
+                            ("noor-cli", "user", "noor", public["noor-cli"]),
+                            ("watch", "auditor", None, public["watch"]), ("rev", "reviewer", None, public["rev"])])
+    ws.start()
+    for name in ("explain", "alerts", "verify", "health"):
+        with pytest.raises(BridgeError) as error:
+            ws.act({"name": name, "request_id": "x"})
+        assert error.value.status == 403, name
+    with pytest.raises(BridgeError) as error:
+        ws.snapshot_request()
+    assert error.value.status == 403
+
+    def send(caller, op, body):
+        signed = gateway_client.signed_request(keys[caller], caller, op, body, now=ws.now())
+        return ws.submit_signed({"signed": signed})
+
+    seen = send("watch", "snapshot", {})
+    assert seen["rule"] == "GW-FORWARDED" and {d["id"] for d in seen["reply"]["devices"]} >= {"maya-phone"}
+    for op in ("verify", "health"):
+        assert send("watch", op, {})["reply"]["rows"], op
+    assert "rows" in send("watch", "alerts", {})["reply"]  # a fresh world may have none
+    assert send("watch", "explain", {"request_id": "x"})["rule"] == "GW-FORWARDED"
+    assert send("watch", "pin", {})["rule"] == "GW-NOT-PERMITTED"
+    assert send("watch", "grant", {"actor": "eve", "asset": "plan"})["rule"] == "GW-NOT-PERMITTED"
+    assert send("rev", "alerts", {})["rule"] == "GW-FORWARDED"
+    assert send("rev", "snapshot", {})["rule"] == "GW-NOT-PERMITTED"
+    assert send("maya-cli", "snapshot", {})["rule"] == "GW-NOT-PERMITTED"
+    assert send("ops", "snapshot", {})["rule"] == "GW-FORWARDED"
+
+    assert send("maya-cli", "read", {"actor": "maya", "asset": "plan", "request_id": "m1"})["rule"] == "GW-FORWARDED"
+    own = send("maya-cli", "audit", {"request_id": "m1"})
+    assert own["rule"] == "GW-FORWARDED" and own["reply"]["decision"] == "allow"
+    assert send("noor-cli", "audit", {"request_id": "m1"})["rule"] == "GW-NOT-OWNER"
+    assert send("maya-cli", "audit", {"request_id": "nobody-made-this"})["rule"] == "GW-NOT-OWNER"
+    assert send("ops", "audit", {"request_id": "m1"})["reply"]["decision"] == "allow"
+
+
+def test_an_auditor_cannot_change_anything_through_the_gateway(tmp_path):
+    from t4.gateway import ROLES
+
+    assert ROLES["auditor"] == frozenset({"snapshot", "alerts", "explain", "verify", "health", "audit"})

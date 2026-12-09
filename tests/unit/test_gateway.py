@@ -196,3 +196,111 @@ def test_revocation_and_rotation_report_a_written_audit_entry(world):
     assert world["gateway"].rotate_caller("maya-app", new_pk) is True
     assert world["gateway"].pending_audit() == 0
     assert rules(world)[-2:] == ["GW-REVOKE-CALLER", "GW-ROTATE-CALLER"]
+
+
+# -- an older copy of the gateway's state cannot undo what its log already recorded -----------------
+
+
+def _state(tmp_path):
+    return (tmp_path / "gw" / "state.json").read_bytes()
+
+
+def _put_back(tmp_path, saved):
+    (tmp_path / "gw" / "state.json").write_bytes(saved)
+
+
+def test_an_old_gateway_state_cannot_bring_back_a_revoked_caller(world, tmp_path):
+    saved = _state(tmp_path)
+    world["gateway"].revoke_caller("maya-app")
+    reply, _ = world["send"]("maya-app", "read", {"actor": "maya", "asset": "plan", "request_id": "r1"})
+    assert reply == {"error": "refused"}
+    _put_back(tmp_path, saved)
+    reply, _ = world["send"]("maya-app", "read", {"actor": "maya", "asset": "plan", "request_id": "r2"}, nonce="n2")
+    assert reply == {"error": "refused"} and world["forwarded"] == []
+    assert rules(world)[-2:] == ["GW-STATE-BEHIND-LOG", "GW-CALLER-REVOKED"]
+
+
+def test_an_admin_change_after_a_rollback_does_not_hide_it(world, tmp_path):
+    saved = _state(tmp_path)
+    world["gateway"].revoke_caller("maya-app")
+    _put_back(tmp_path, saved)
+    new_pk, _ = world["signer"].sig_keygen()
+    world["gateway"].rotate_caller("ops", new_pk)
+    reply, _ = world["send"]("maya-app", "read", {"actor": "maya", "asset": "plan", "request_id": "r1"})
+    assert reply == {"error": "refused"} and rules(world)[-1] == "GW-CALLER-REVOKED"
+
+
+def test_an_old_gateway_state_cannot_bring_back_a_rotated_key(world, tmp_path):
+    saved = _state(tmp_path)
+    new_pk, new_sk = world["signer"].sig_keygen()
+    world["gateway"].rotate_caller("maya-app", new_pk)
+    _put_back(tmp_path, saved)
+    reply, _ = world["send"]("maya-app", "read", {"actor": "maya", "asset": "plan", "request_id": "r1"}, nonce="old")
+    assert reply == {"error": "refused"} and rules(world)[-1] == "GW-BAD-SIGNATURE"
+    reply, _ = world["send"]("maya-app", "read", {"actor": "maya", "asset": "plan", "request_id": "r2"},
+                             nonce="new", key=new_sk)
+    assert reply == {"forwarded": "read"}
+
+
+def test_an_old_gateway_state_does_not_allow_a_replay(world, tmp_path):
+    saved = _state(tmp_path)
+    reply, signed = world["send"]("maya-app", "read", {"actor": "maya", "asset": "plan", "request_id": "r1"})
+    assert reply == {"forwarded": "read"}
+    _put_back(tmp_path, saved)
+    assert world["gateway"].handle(signed, NOW, lambda r: {"ok": True}) == {"error": "refused"}
+    assert rules(world)[-1] == "GW-REPLAY" and len(world["forwarded"]) == 1
+
+
+def test_an_old_gateway_state_keeps_later_enrolments_and_decisions(world, tmp_path):
+    saved = _state(tmp_path)
+    pk, sk = world["signer"].sig_keygen()
+    world["gateway"].enroll("maya-tablet", "user", pk, actor="maya")
+    world["send"]("ana", "decide", {"alert_id": "authority-4", "evidence": "a" * 64, "verdict": "reject", "reason": ""})
+    _put_back(tmp_path, saved)
+    reply, _ = world["send"]("maya-tablet", "read", {"actor": "maya", "asset": "plan", "request_id": "r1"},
+                             nonce="t1", key=sk)
+    assert reply == {"forwarded": "read"}
+    world["send"]("ana", "decide", {"alert_id": "authority-4", "evidence": "a" * 64, "verdict": "reject",
+                                    "reason": ""}, nonce="d2")
+    assert rules(world)[-1] == "GW-DUPLICATE-DECISION"
+
+
+def test_normal_operation_raises_no_rollback_alert(world, tmp_path):
+    world["send"]("maya-app", "read", {"actor": "maya", "asset": "plan", "request_id": "r1"})
+    world["send"]("maya-app", "read", {"actor": "noor", "asset": "plan", "request_id": "r2"}, nonce="n2")
+    new_pk, _ = world["signer"].sig_keygen()
+    world["gateway"].rotate_caller("ops", new_pk)
+    world["gateway"].revoke_caller("ana")
+    world["send"]("maya-app", "read", {"actor": "maya", "asset": "plan", "request_id": "r3"}, nonce="n3")
+    assert "GW-STATE-BEHIND-LOG" not in rules(world)
+
+
+def test_revocation_works_even_when_the_log_cannot_be_read(world, tmp_path):
+    class Unreadable:
+        def __getattr__(self, name):
+            def fail(*args, **kwargs):
+                raise OSError("audit log unavailable")
+            return fail
+
+    gateway = Gateway(tmp_path / "gw", world["signer"], Unreadable())
+    assert gateway.revoke_caller("maya-app") is False
+    reply, _ = world["send"]("maya-app", "read", {"actor": "maya", "asset": "plan", "request_id": "r1"})
+    assert reply == {"error": "refused"} and rules(world)[-2:] == ["GW-REVOKE-CALLER", "GW-CALLER-REVOKED"]
+
+
+
+def test_a_user_audits_only_its_own_requests(world):
+    signer, keys, gateway = world["signer"], world["keys"], world["gateway"]
+
+    def audit(request_id, owner_lookup, nonce):
+        signed = sign_request(signer, keys["maya-app"][1], caller="maya-app", op="audit",
+                              body={"request_id": request_id}, nonce=nonce, issued_at=NOW)
+        return gateway.handle(signed, NOW, lambda r: {"ok": r["request_id"]}, request_owner=owner_lookup)
+
+    owners = {"mine": "maya", "theirs": "noor"}.get
+    assert audit("mine", owners, "a1") == {"ok": "mine"}
+    assert audit("theirs", owners, "a2") == {"error": "refused"} and rules(world)[-1] == "GW-NOT-OWNER"
+    assert audit("unknown", owners, "a3") == {"error": "refused"}
+    assert audit("mine", None, "a4") == {"error": "refused"}  # no way to check: refused
+    reply, _ = world["send"]("ops", "audit", {"request_id": "theirs"}, nonce="a5")
+    assert reply == {"forwarded": "audit"}  # admins are not limited

@@ -8,9 +8,11 @@ Why it exists
     not changed, so the judged contract stays exactly as it is.
 
 Roles and what each may do
-    user      read, protected_read, audit -- and only as the actor bound to its key
-    admin     setup, revoke, audit
-    reviewer  decide: approve or reject an alert ({"alert_id", "evidence", "verdict", "reason"}),
+    user      read, protected_read, audit -- and only as the actor bound to its key (an audit
+              lookup only for requests made as that actor: GW-NOT-OWNER otherwise)
+    auditor   snapshot, alerts, explain, verify, health, audit: sees everything, changes nothing
+    admin     setup, revoke, audit, every authority command, pin, and everything an auditor sees
+    reviewer  alerts, explain, and decide: approve or reject an alert ({"alert_id", "evidence", "verdict", "reason"}),
               where ``evidence`` is the SHA-256 of the alert record being judged. The gateway
               refuses an unknown alert (GW-UNKNOWN-ALERT) or changed evidence (GW-STALE-EVIDENCE),
               refuses the same verdict twice (GW-DUPLICATE-DECISION) and records a different later
@@ -32,6 +34,12 @@ Limits, stated plainly
     The gateway's own folder holds its registry and nonces; whoever can write it can enroll a
     caller (the same trust boundary as the authority). Enrolling callers is not itself
     authenticated: run it on the operator's machine. Nonces are kept for the time window only.
+    An older copy of the state put back in the folder is caught up from the gateway's own log
+    before any request is decided (``GW-STATE-BEHIND-LOG``): revocations, key rotations,
+    enrolments, decisions and spent nonces recorded after it are re-applied. This relies on the
+    log being intact (verify and pin it). A revocation whose audit entry was still queued when
+    the copy was taken is not in the log and is lost with the copy; the queue is written right
+    after each change, so that window exists only while the log is failing.
 """
 from __future__ import annotations
 
@@ -50,11 +58,15 @@ REQUEST_FIELDS = frozenset({"type", "caller", "op", "body", "nonce", "issued_at"
 DECISION_TYPE = "review-decision"
 AUTHORITY_OPS = frozenset({"grant", "ungrant", "revoke_device", "revoke_actor", "revoke_key", "enroll",
                            "backup", "restore", "rotate", "session_message", "pin"})
+# Read-only views of identities, assets, decisions and security events: never unauthenticated.
+MONITOR_OPS = frozenset({"snapshot", "alerts", "explain", "verify", "health"})
 ROLES = {
+    # A user's "audit" is limited to requests made as its own actor (GW-NOT-OWNER otherwise).
     "user": frozenset({"read", "protected_read", "audit"}),
     # Adapter administration and every authority command go through the same signed checks.
-    "admin": frozenset({"setup", "revoke", "audit"}) | AUTHORITY_OPS,
-    "reviewer": frozenset({"decide"}),
+    "admin": frozenset({"setup", "revoke", "audit"}) | AUTHORITY_OPS | MONITOR_OPS,
+    "reviewer": frozenset({"decide", "alerts", "explain"}),
+    "auditor": MONITOR_OPS | frozenset({"audit"}),  # sees everything, changes nothing
 }
 RATE_LIMIT = 60  # requests per caller per RATE_WINDOW seconds; above it: GW-RATE-LIMITED
 RATE_WINDOW = 60.0
@@ -63,6 +75,7 @@ VERDICTS = frozenset({"approve", "reject"})
 MAX_NONCES = 50_000
 MAX_REASON = 300
 REFUSED = {"error": "refused"}
+NEVER = 1e15  # a nonce expiry that never passes (finite: state is canonical JSON)
 
 
 class Gateway:
@@ -77,8 +90,72 @@ class Gateway:
         if check_time(window) <= 0:
             raise NodeError("the time window must be positive")
         check_time(skew)
-        FileStore.create(directory, {RECORD: {"callers": {}, "nonces": {}, "W": window, "s": skew}})
+        last_seq = getattr(log, "last_seq", None)
+        FileStore.create(directory, {RECORD: {"callers": {}, "nonces": {}, "W": window, "s": skew,
+                                              "log_seq": last_seq() if callable(last_seq) else 0}})
         return cls(directory, signer, log)
+
+    # -- state that cannot fall behind its log ---------------------------------
+
+    def _open(self, txn, *, strict: bool = True) -> dict:
+        """Load the record and bring it up to date with the log before anything is decided.
+
+        ``strict=False`` is for revocation only: revoking must succeed even when the log cannot be
+        read or compared (requests are refused in that state anyway, because they are strict).
+        """
+        record = require_record(txn.get(RECORD), "gateway")
+        try:
+            self._catch_up(record)
+        except Exception:  # noqa: BLE001
+            if strict:
+                raise
+        return record
+
+    def _catch_up(self, record: dict) -> None:
+        """Re-apply what the log recorded after the state was saved.
+
+        Every entry this gateway writes is written under its state lock and its sequence number is
+        saved as ``log_seq``. A log that is further ahead means the state is an older copy (restored
+        from a backup or put back by hand) or a write was interrupted. Enrolments, caller
+        revocations, key rotations, reviewer decisions and spent nonces after ``log_seq`` are
+        re-applied from the log, so an older copy can neither re-enable a caller or a key nor allow
+        a replay, and a ``GW-STATE-BEHIND-LOG`` alert is written. The log is the independent
+        history this relies on: it must be this gateway's own log, and protecting it (pins,
+        verification) is what keeps it trustworthy. Raises (so requests are refused) when the
+        missing entries were archived away or the log is shorter than the state remembers.
+        """
+        last_seq = getattr(self.log, "last_seq", None)
+        if not callable(last_seq):
+            return  # a log without sequence numbers cannot be compared
+        head = last_seq()
+        known = record.get("log_seq")
+        upgrading = known is None  # saved before this check existed: replay the whole log once
+        known = 0 if upgrading else known
+        if head == known:
+            return
+        if head < known:
+            raise NodeError("the gateway log is shorter than its state remembers")
+        anchor = getattr(self.log, "anchor", None)
+        archived = (anchor() or {}).get("seq", 0) if callable(anchor) else 0
+        if archived > known and not upgrading:
+            raise NodeError("the gateway state is older than the archived part of its log")
+        reapplied = 0
+        for entry in self.log.iter_entries():
+            if entry["seq"] > known:
+                reapplied += _reapply(record, entry, full=not upgrading)
+        record["log_seq"] = head
+        if not upgrading:
+            self._logged(record, self.log.alert(
+                rule="GW-STATE-BEHIND-LOG", actor="gateway", target="gateway",
+                explanation=(f"The gateway state was older than its log (entries {known + 1} to {head}): "
+                             "a restored copy or an interrupted write. Caller changes, decisions and "
+                             f"spent nonces from the log were re-applied ({reapplied})."),
+                detail={"from_seq": known, "to_seq": head, "reapplied": reapplied}))
+
+    @staticmethod
+    def _logged(record: dict, written: Any) -> None:
+        if isinstance(written, dict) and type(written.get("seq")) is int:
+            record["log_seq"] = max(record.get("log_seq") or 0, written["seq"])
 
     # -- enrolment ------------------------------------------------------------
 
@@ -90,7 +167,7 @@ class Gateway:
         False if it is still pending (it is written by the next request or call that can log).
         """
         with self.store.locked() as txn:
-            record = require_record(txn.get(RECORD), "gateway")
+            record = self._open(txn, strict=False)
             entry = record["callers"].get(caller)
             if entry is None:
                 raise NodeError("unknown caller")
@@ -106,7 +183,7 @@ class Gateway:
         Saved before it is logged, like ``revoke_caller``; returns whether the entry was written.
         """
         with self.store.locked() as txn:
-            record = require_record(txn.get(RECORD), "gateway")
+            record = self._open(txn)
             entry = record["callers"].get(caller)
             if entry is None or entry.get("revoked"):
                 raise NodeError("unknown or revoked caller")
@@ -114,7 +191,8 @@ class Gateway:
                 raise NodeError("public key already used")
             entry["public_key"] = b64e(public_key)
             _queue(record, action="rotate_caller", target=caller, rule="GW-ROTATE-CALLER",
-                   request_id=f"rotate-{hashlib.sha256(public_key).hexdigest()[:32]}")
+                   request_id=f"rotate-{hashlib.sha256(public_key).hexdigest()[:32]}",
+                   detail={"public_key": b64e(public_key)})  # lets an older state copy catch up
             txn.put(RECORD, record)
         return self.flush_audit()
 
@@ -122,10 +200,9 @@ class Gateway:
         """Write queued administrative audit entries. Returns True when none remain. Never raises."""
         try:
             with self.store.locked() as txn:
-                record = require_record(txn.get(RECORD), "gateway")
-                if record.get("pending_audit"):
-                    self._flush(record)  # on failure nothing commits; append_once makes the retry safe
-                    txn.put(RECORD, record)
+                record = self._open(txn)
+                self._flush(record)  # on failure nothing commits; append_once makes the retry safe
+                txn.put(RECORD, record)
                 return True
         except Exception:  # noqa: BLE001 - the change is already saved; the entry stays queued
             return False
@@ -141,7 +218,8 @@ class Gateway:
         write = getattr(self.log, "append_once", None)
         write = write if callable(write) else self.log.append
         while pending:
-            write(actor="gateway", decision="allow", detail={}, **pending[0])
+            entry = dict(pending[0])
+            self._logged(record, write(actor="gateway", decision="allow", detail=entry.pop("detail", {}), **entry))
             pending.pop(0)
 
     def enroll(self, caller: str, role: str, public_key: bytes, *, actor: str | None = None) -> None:
@@ -155,51 +233,61 @@ class Gateway:
         if not isinstance(public_key, bytes) or (size is not None and len(public_key) != size):
             raise NodeError("invalid public key")
         with self.store.locked() as txn:
-            record = require_record(txn.get(RECORD), "gateway")
+            record = self._open(txn)
             if caller in record["callers"]:
                 raise NodeError("caller already enrolled")
             if any(entry["public_key"] == b64e(public_key) for entry in record["callers"].values()):
                 raise NodeError("public key already used")
-            self.log.append(actor="gateway", action="enroll", target=caller, decision="allow",
-                            rule="GW-ENROLL", request_id=f"enroll-{hashlib.sha256(public_key).hexdigest()[:32]}",
-                            detail={"role": role, "actor": actor or ""})
+            self._logged(record, self.log.append(
+                actor="gateway", action="enroll", target=caller, decision="allow", rule="GW-ENROLL",
+                request_id=f"enroll-{hashlib.sha256(public_key).hexdigest()[:32]}",
+                detail={"role": role, "actor": actor or "", "public_key": b64e(public_key)}))
             record["callers"][caller] = {"role": role, "actor": actor or "", "public_key": b64e(public_key)}
             txn.put(RECORD, record)
 
     # -- requests -------------------------------------------------------------
 
     def handle(self, signed: Any, now: float, forward: Callable[[dict], dict],
-               alert_lookup: Callable[[str], str | None] | None = None) -> dict:
+               alert_lookup: Callable[[str], str | None] | None = None,
+               request_owner: Callable[[str], str | None] | None = None) -> dict:
         """Check a signed request; forward it or record a decision. Never raises.
 
         ``alert_lookup(alert_id)`` returns the SHA-256 of that alert's current record, or ``None``
         when no such alert exists; without it reviewer decisions are refused.
+        ``request_owner(request_id)`` returns the actor a request was made as, or ``None``; a user's
+        ``audit`` is forwarded only for its own actor's requests, and refused without it.
         """
         try:
             check_time(now)
             with self.store.locked() as txn:
-                record = require_record(txn.get(RECORD), "gateway")
+                record = self._open(txn)
                 if record.get("pending_audit"):
                     # Administrative changes are already in force; their entries go into the log
                     # before this request's. If they still cannot be written, refuse (fail closed).
                     self._flush(record)
-                    txn.put(RECORD, record)
+                txn.put(RECORD, record)
                 rule, body, signature = self._judge(record, signed, now)
                 if rule == "GW-OK" and body["op"] == "decide":
                     rule = self._judge_decision(record, body["body"], alert_lookup)
+                if rule == "GW-OK" and body["op"] == "audit" and record["callers"][body["caller"]]["role"] == "user":
+                    rule = _judge_owner(record["callers"][body["caller"]]["actor"], body["body"], request_owner)
                 request_id = hashlib.sha256(canonical(signed if isinstance(signed, dict) else str(signed))).hexdigest()[:32]
                 caller = body["caller"] if body else "unknown"
                 op = body["op"] if body else "unknown"
+                spent = _spent_nonce(record, body)  # logged, so an older state copy cannot forget it
                 if rule != "GW-OK":
-                    self.log.append(actor=str(caller)[:200], action=str(op)[:64], target="gateway", decision="deny",
-                                    rule=rule, request_id=request_id, detail={})
+                    self._logged(record, self.log.append(
+                        actor=str(caller)[:200], action=str(op)[:64], target="gateway", decision="deny",
+                        rule=rule, request_id=request_id, detail=spent))
                     txn.put(RECORD, record)
                     return dict(REFUSED)
                 txn.put(RECORD, record)  # the nonce is spent before anything is forwarded
                 if op == "decide":
-                    return self._record_decision(record, body, signature, request_id, txn)
-                self.log.append(actor=caller, action=op, target="adapter", decision="allow", rule="GW-FORWARDED",
-                                request_id=request_id, detail={"actor": str(body["body"].get("actor", ""))[:200]})
+                    return self._record_decision(record, body, signature, request_id, txn, spent)
+                self._logged(record, self.log.append(
+                    actor=caller, action=op, target="adapter", decision="allow", rule="GW-FORWARDED",
+                    request_id=request_id, detail={"actor": str(body["body"].get("actor", ""))[:200], **spent}))
+                txn.put(RECORD, record)
             return forward({**body["body"], "op": op})
         except Exception:  # noqa: BLE001 - anything unexpected is a refusal
             return dict(REFUSED)
@@ -257,15 +345,17 @@ class Gateway:
             return "GW-DUPLICATE-DECISION"
         return "GW-OK"
 
-    def _record_decision(self, record: dict, body: dict, signature: bytes, request_id: str, txn) -> dict:
+    def _record_decision(self, record: dict, body: dict, signature: bytes, request_id: str, txn,
+                         spent: dict) -> dict:
         decision = body["body"]
         reviews = record.setdefault("reviews", {})
         earlier = reviews.get(decision["alert_id"])
         rule = "REV-CONFLICT" if earlier else "REV-DECISION"
-        self.log.append(actor=body["caller"], action="review", target=decision["alert_id"],
-                        decision=decision["verdict"], rule=rule, request_id=request_id,
-                        detail={"reason": decision["reason"], "evidence": decision["evidence"], "nonce": body["nonce"],
-                                "issued_at": json.dumps(body["issued_at"]), "signature": signature.hex()})
+        self._logged(record, self.log.append(
+            actor=body["caller"], action="review", target=decision["alert_id"],
+            decision=decision["verdict"], rule=rule, request_id=request_id,
+            detail={"reason": decision["reason"], "evidence": decision["evidence"], "nonce": body["nonce"],
+                    "issued_at": json.dumps(body["issued_at"]), "signature": signature.hex(), **spent}))
         entry = reviews.setdefault(decision["alert_id"], {"verdicts": [], "reviewers": []})
         entry["verdicts"].append(decision["verdict"])
         entry["reviewers"].append(body["caller"])
@@ -277,13 +367,80 @@ class Gateway:
         """Durable review status per alert: approve, reject or conflict, with the reviewers."""
         with self.store.locked() as txn:
             record = require_record(txn.get(RECORD), "gateway")
+            before = record.get("log_seq")
+            self._catch_up(record)
+            if record.get("log_seq") != before:
+                txn.put(RECORD, record)  # only when the log had to be caught up (polling stays read-only)
         return {alert: {"status": "conflict" if len(set(r["verdicts"])) > 1 else r["verdicts"][0],
                         "reviewers": list(r["reviewers"])} for alert, r in record.get("reviews", {}).items()}
 
 
-def _queue(record: dict, **entry: str) -> None:
+def _queue(record: dict, *, detail: dict | None = None, **entry: str) -> None:
     """Queue an administrative audit entry in the same commit as the change it records."""
-    record.setdefault("pending_audit", []).append(entry)
+    record.setdefault("pending_audit", []).append({**entry, "detail": dict(detail or {})})
+
+
+def _judge_owner(actor: str, request: dict, request_owner) -> str:
+    """GW-OK only if the audited request was made as ``actor`` (unknown or unanswerable: refused)."""
+    request_id = request.get("request_id")
+    if request_owner is None or not isinstance(request_id, str):
+        return "GW-NOT-OWNER"
+    try:
+        owner = request_owner(request_id)
+    except Exception:  # noqa: BLE001 - a lookup that fails cannot prove ownership
+        owner = None
+    return "GW-OK" if owner is not None and owner == actor else "GW-NOT-OWNER"
+
+
+def _spent_nonce(record: dict, body: dict | None) -> dict:
+    """Detail fields naming the nonce this request spent (empty if it spent none)."""
+    if not body:
+        return {}
+    key = hashlib.sha256(canonical([body["caller"], body["nonce"]])).hexdigest()
+    until = record["nonces"].get(key)
+    return {} if until is None else {"nonce_key": key, "nonce_until": json.dumps(until)}
+
+
+def _reapply(record: dict, entry: dict, *, full: bool) -> int:
+    """Apply one logged gateway event to an older record; returns 1 if it changed something.
+
+    Caller changes are applied only from entries that carry the public key (older entries do not,
+    and a state saved before this check already holds them). Decisions and nonces only when
+    ``full``: when upgrading a state saved before ``log_seq`` existed they are already in it.
+    """
+    rule, target, detail = entry["rule"], entry["target"], entry.get("detail", {})
+    callers = record["callers"]
+    if rule == "GW-ENROLL":
+        key, role = detail.get("public_key"), detail.get("role")
+        if target not in callers and isinstance(key, str) and role in ROLES:
+            callers[target] = {"role": role, "actor": str(detail.get("actor", "")), "public_key": key}
+            return 1
+    elif rule == "GW-REVOKE-CALLER":
+        if target in callers and not callers[target].get("revoked"):
+            callers[target]["revoked"] = True
+            return 1
+    elif rule == "GW-ROTATE-CALLER":
+        key = detail.get("public_key")
+        if target in callers and isinstance(key, str) and callers[target]["public_key"] != key:
+            callers[target]["public_key"] = key
+            return 1
+    if not full:
+        return 0
+    changed = 0
+    if isinstance(detail.get("nonce_key"), str):
+        try:
+            until = float(json.loads(str(detail.get("nonce_until"))))
+        except (ValueError, TypeError):
+            until = NEVER  # unreadable expiry: keep the nonce spent (fail closed)
+        if detail["nonce_key"] not in record["nonces"]:
+            record["nonces"][detail["nonce_key"]] = until
+            changed = 1
+    if rule in ("REV-DECISION", "REV-CONFLICT") and entry["decision"] in VERDICTS:
+        review = record.setdefault("reviews", {}).setdefault(target, {"verdicts": [], "reviewers": []})
+        review["verdicts"].append(entry["decision"])
+        review["reviewers"].append(entry["actor"])
+        changed = 1
+    return changed
 
 
 def _valid_decision(decision: Mapping[str, Any]) -> bool:
